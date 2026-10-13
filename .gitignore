@@ -6,3 +6,4 @@ bots/*/build/
 bots/*/target/
 .vscode
 .battle
+.venv/
