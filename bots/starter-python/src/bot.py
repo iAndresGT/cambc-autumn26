@@ -7,6 +7,7 @@ from cambc import game_map
 
 Team, Item = cambc.Team, cambc.ItemType
 
+
 def distance(a, b):
     return a.chebyshev_distance(b)
 
