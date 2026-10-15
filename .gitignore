@@ -7,3 +7,6 @@ bots/*/target/
 .vscode
 .battle
 .venv/
+draftbot
+simpledraft
+logs/*
