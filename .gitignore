@@ -10,3 +10,5 @@ bots/*/target/
 draftbot
 logs/*
 backup/
+
+__pycache__/

@@ -1,10 +1,20 @@
 """Ryth: pathfinding only, towards a list of targets."""
 import cambc
+import math
 import sys
 from cambc import game_map
 from bots.camp_fight import clear_camp, report_dead
 
+from drafting import lookup_codec
+
 Team = cambc.Team
+
+# Vendetta's stats fed to tables.best_camps_from(node, damage, health).
+CHAMPION_DAMAGE = 68.8
+CHAMPION_HEALTH = 1200
+
+current_node = "S"     # lookup node we start the next route from (initially the spawn)
+cleared_nodes = set()  # camp labels already defeated; never targeted again
 
 def log(*args):
     # flush=True por si la salida se bufferiza y se pierde al terminar el turno
@@ -30,6 +40,24 @@ def blocked_tiles(target):
 
 
 def compute_targets():
+    """Next target(s) as a list of positions.
+
+    With the lookup tables: the best camp (not cleared yet, reachable) from
+    current_node according to tables.best_camps_from(). Without them: all wolves.
+    """
+    tables = lookup_codec.load()
+
+    if tables:
+        for label in tables.best_camps_from(current_node, CHAMPION_DAMAGE, CHAMPION_HEALTH):
+            if label in cleared_nodes:
+                continue
+            if tables.distance(current_node, label) == math.inf:
+                continue
+            x, y = tables.camp(label)["coords"]
+            log("Target", label, (x, y), "from", current_node)
+            return [cambc.Vec2(x, y)]
+        return []
+
     wolves = []
     # All wolves for now
     for group in game_map.camp_groups():
@@ -37,6 +65,23 @@ def compute_targets():
             if camp.is_wolf():
                 wolves.append(camp.spawn_position())
     return wolves
+
+
+def mark_cleared(target):
+    """Make the camp defeated at `target` the current node (lookup tables only).
+
+    Returns True if the tables are in use, so the caller must compute_targets() again.
+    """
+    global current_node
+    tables = lookup_codec.load()
+    if not tables:
+        return False
+    for label in tables.camp_labels():
+        if tables.camp(label)["coords"] == (target.x, target.y):
+            current_node = label
+            cleared_nodes.add(label)
+            return True
+    return False
 
 
 def has_arrived(target):
@@ -115,8 +160,12 @@ class Vendetta:
                 move_towards(target)
  
             if has_arrived(target):
-                if clear_camp(target): 
+                if clear_camp(target):
                     self.index += 1
+                    # Lookup tables: the defeated camp is our new node, pick the next target.
+                    if mark_cleared(target):
+                        self.targets = compute_targets()
+                        self.index = 0
  
         # No targets left: recall to go back home.
         if self.index >= len(self.targets):

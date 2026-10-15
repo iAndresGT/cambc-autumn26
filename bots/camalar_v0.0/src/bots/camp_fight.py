@@ -93,7 +93,7 @@ def _attack(me, camps):
         return False
     try:
         me.attack(camp)
-    except cambc.Error:
+    except Exception:  # cambc.Error; the bot validator only allows builtin exception types
         return False
     return True
 
@@ -117,7 +117,7 @@ def _cast(me, camps):
                 if camp is not None:
                     # Ground-targeted spells take a tile, the others take the unit.
                     ability.use(camp.position() if ability.can_target_ground() else camp)
-        except cambc.Error:
+        except Exception:
             pass  # e.g. a spell that excludes walking, on the turn we walked
         return
 
