@@ -9,3 +9,4 @@ bots/*/target/
 .venv/
 draftbot
 logs/*
+backup/
