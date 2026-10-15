@@ -1,0 +1,103 @@
+"""Ryth: pathfinding only, towards a list of targets."""
+import cambc
+import sys
+from cambc import game_map
+
+Team = cambc.Team
+
+def log(*args):
+    # flush=True por si la salida se bufferiza y se pierde al terminar el turno
+    print("[draft]", *args, flush=True)
+    print("[draft-err]", *args, file=sys.stderr, flush=True) 
+
+
+
+def tiles_around(position, radius):
+    tiles = cambc.Bitboard()
+    tiles.draw_chebyshev(position, radius)
+    return tiles
+
+
+def blocked_tiles(target):
+    # Terrain + visible units. The target tile (a camp) also counts as blocked.
+    blocked = (game_map.walls() | game_map.holes() | game_map.altars()
+               | game_map.spawn_region(Team.ENEMY) | cambc.vision.champion_tiles()
+               | cambc.vision.camp_tiles() | cambc.vision.teleport_tiles())
+    blocked.set(target, True)
+    blocked.set(cambc.me().position(), False)
+    return blocked
+
+
+def compute_targets():
+    # For now: only the first wolf camp in the camp list.
+    for group in game_map.camp_groups():
+        for camp in group.camps():
+            if camp.is_wolf():
+                return [camp.spawn_position()]
+    return []
+
+
+def has_arrived(target):
+    # Arrived = within attack range of the target, without standing on its tile.
+    me = cambc.me()
+    position = me.position()
+    return position != target and position.chebyshev_distance(target) <= me.attack_range()
+
+
+def move_towards(target):
+    me = cambc.me()
+    if not me.can_move():
+        return False
+
+    blocked = blocked_tiles(target)
+
+    # Valid destinations: free tiles from which the target can be reached.
+    goals = tiles_around(target, me.attack_range()) & ~blocked
+    if goals.is_empty():
+        return False
+
+    field = cambc.DistanceField()
+    field.compute(blocked, goals, cambc.Bitboard())
+    direction = field.next_move_from(me.position())
+    if direction is None:
+        return False
+    return me.move(direction)
+
+
+class Ryth:
+    def __init__(self):
+        self.targets = None  # list of positions (Vec2); None = not computed yet
+        self.index = 0       # current target
+
+    def play_turn(self):
+        me = cambc.me()
+
+        # Let the recall channel run, and skip turns when dead.
+        if not me.is_alive() or me.is_recalling():
+            return
+
+        at_home = game_map.spawn_region(Team.ALLY).is_set(me.position())
+
+        # At home, (re)compute the targets.
+        if at_home and (self.targets is None or self.index >= len(self.targets)):
+            self.targets = compute_targets()
+            self.index = 0
+
+        if self.targets is None:
+            return
+
+        if self.index < len(self.targets):
+            target = self.targets[self.index]
+ 
+            # Move first, then check arrival with the updated position.
+            if not has_arrived(target):
+                move_towards(target)
+ 
+            if has_arrived(target):
+                # TODO: camp-clearing code goes here.
+                self.index += 1
+ 
+        # No targets left: recall to go back home.
+        if self.index >= len(self.targets):
+            if not game_map.spawn_region(Team.ALLY).is_set(me.position()):
+                me.recall()

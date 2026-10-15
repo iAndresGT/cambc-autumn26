@@ -8,5 +8,4 @@ bots/*/target/
 .battle
 .venv/
 draftbot
-simpledraft
 logs/*
