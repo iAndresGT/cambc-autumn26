@@ -2,6 +2,7 @@
 import cambc
 import sys
 from cambc import game_map
+from bots.camp_fight import clear_camp, report_dead
 
 Team = cambc.Team
 
@@ -29,12 +30,13 @@ def blocked_tiles(target):
 
 
 def compute_targets():
-    # For now: only the first wolf camp in the camp list.
+    wolves = []
+    # All wolves for now
     for group in game_map.camp_groups():
         for camp in group.camps():
             if camp.is_wolf():
-                return [camp.spawn_position()]
-    return []
+                wolves.append(camp.spawn_position())
+    return wolves
 
 
 def has_arrived(target):
@@ -72,6 +74,8 @@ class Ryth:
     def play_turn(self):
         me = cambc.me()
 
+        report_dead(not me.is_alive())
+
         # Let the recall channel run, and skip turns when dead.
         if not me.is_alive() or me.is_recalling():
             return
@@ -94,8 +98,8 @@ class Ryth:
                 move_towards(target)
  
             if has_arrived(target):
-                # TODO: camp-clearing code goes here.
-                self.index += 1
+                if clear_camp(target): 
+                    self.index += 1
  
         # No targets left: recall to go back home.
         if self.index >= len(self.targets):
