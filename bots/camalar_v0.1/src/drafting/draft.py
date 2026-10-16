@@ -15,8 +15,9 @@ PRIORITY = [
 ]
 
 # Configuration of the priority score of camp destinations (Lookup Table 1).
-GOLD_PRIORITY = 0.2
-VALUE_PRIORITY = 2
+GOLD_PRIORITY = 0.4
+VALUE_PRIORITY = 1.5
+GEM_CLUSTER_PRIORITY = 0.9
 # Camp groups made only of gold clusters have this fixed value in Lookup Table 1
 # (score = GOLD_ONLY_VALUE / dist), instead of the gems/gold formula.
 GOLD_ONLY_VALUE = 0.001
@@ -134,6 +135,8 @@ def _camp_group_stats(group, design):
         strength += stats[0]
         if stats[0] > 0:
             health += stats[1]
+        else:
+            health += GEM_CLUSTER_PRIORITY * stats[1]
     return max(1, health), strength, gold_only
 
 
