@@ -90,8 +90,93 @@ def has_arrived(target):
     position = me.position()
     return position != target and position.chebyshev_distance(target) <= me.attack_range()
 
-
 def move_towards(target):
+    me = cambc.me()
+    if not me.can_move():
+        return False
+
+    blocked = blocked_tiles(target)
+    goals = tiles_around(target, me.attack_range()) & ~blocked
+    if goals.is_empty():
+        return False
+
+    field = cambc.DistanceField()
+    field.compute(blocked, goals, cambc.Bitboard())
+    pos = me.position()
+    current_dist = field.get(pos)
+
+    if current_dist >= 65535:
+        return False
+
+    # 1. Option: Walk only
+    walk_dir = field.next_move_from(pos)
+    best_action = None
+    best_score = current_dist
+
+    if walk_dir is not None:
+        walk_score = field.get(pos + walk_dir)
+        if walk_score < best_score:
+            best_score = walk_score
+            best_action = ("WALK", walk_dir)
+
+    # 2. Options: Dash only & Dash + Walk
+    dash_ability = None
+    for ability in me.abilities():
+        if ability.is_dash() and ability.is_ready():
+            dash_ability = ability
+            break
+
+    if dash_ability is not None:
+        # Dash cannot cross walls or units, but can cross holes
+        dash_obstacles = (game_map.walls() | game_map.altars()
+                          | game_map.spawn_region(Team.ENEMY)
+                          | cambc.vision.champion_tiles()
+                          | cambc.vision.camp_tiles())
+        dash_obstacles.set(pos, False)
+
+        # Legal 2-step paths avoiding walls, landing on free non-hole tiles
+        legal_dash_landings = dash_obstacles.reachable_tiles(pos, 2) & ~blocked
+        legal_dash_landings.set(pos, False)
+
+        for landing in legal_dash_landings.positions():
+            landing_dist = field.get(landing)
+            if landing_dist >= 65535:
+                continue
+
+            # Dash only (only chosen if strictly better than walking)
+            if landing_dist < best_score:
+                best_score = landing_dist
+                best_action = ("DASH_ONLY", landing)
+
+            # Dash + Walk
+            if landing_dist > 0:
+                walk_after = field.next_move_from(landing)
+                if walk_after is not None:
+                    combo_score = field.get(landing + walk_after)
+                    if combo_score < best_score:
+                        best_score = combo_score
+                        best_action = ("DASH_AND_WALK", landing, walk_after)
+
+    # 3. Execution
+    if best_action is None:
+        return False
+
+    action_type = best_action[0]
+    if action_type == "WALK":
+        return me.move(best_action[1])
+    elif action_type == "DASH_ONLY":
+        return dash_ability.use(best_action[1])
+    elif action_type == "DASH_AND_WALK":
+        landing, walk_after = best_action[1], best_action[2]
+        if dash_ability.use(landing):
+            me.move(walk_after)
+            return True
+        return False
+
+    return False
+
+
+def move_towards2(target):
     me = cambc.me()
     if not me.can_move():
         return False
