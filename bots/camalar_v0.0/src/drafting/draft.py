@@ -3,6 +3,9 @@ import sys
 import cambc
 from drafting import lookup_codec
 
+# Native building blocks: map() over these runs whole rows without Python bytecode.
+from operator import add, floordiv, itemgetter, mod, mul
+
 PRIORITY = [
     cambc.ChampionDraft.RYTH,
     cambc.ChampionDraft.TAVI,
@@ -18,6 +21,11 @@ VALUE_PRIORITY = 2
 # (score = GOLD_ONLY_VALUE / dist), instead of the gems/gold formula.
 GOLD_ONLY_VALUE = 0.001
 GOLD_CLUSTER = cambc.CampType.GOLD_CLUSTER
+
+# Fuel left that the table building must never touch: the champion pick (and
+# the memory submit) happen after it, and a draft that runs out of fuel without
+# picking gets random champions.
+FUEL_RESERVE = 3000000
 
 # Filled in by play() so later code can reuse them.
 NODES = []          # node metadata, same order as matrix rows/columns
@@ -45,9 +53,9 @@ def log(*args):
 
 # Fuel notes: Python is very expensive in the sandbox (thousands of fuel per
 # simple loop iteration), so the code below keeps per-item Python work minimal:
-# native Bitboard operations where possible, no per-entry matrix computation
-# (the decoder rebuilds Lookup Table 1 on demand), no exceptions, no sorting
-# with key functions.
+# native Bitboard / DistanceField operations, map()/bytes()/min() over whole
+# rows instead of loops over pairs, no per-entry matrix computation (the decoder
+# rebuilds Lookup Table 1 on demand), no exceptions, no sorting with key functions.
 
 
 # ---------------------------------------------------------------------------
@@ -89,13 +97,14 @@ def _altar_access_tiles(altar_tiles, impassable):
 
 
 def _camp_group_stats(group, design):
-    """(health, strength) of a camp group, from the camp design stats.
+    """(health, strength, gold_only) of a camp group, from the camp design stats.
 
     Camps are not visible during the draft, so live values are unavailable;
     design stats are cached per camp kind (`design`) to avoid repeated calls.
 
     health   = max(1, sum(health of members with strength > 0))
     strength = sum(strength of every member)
+    gold_only = every member is a gold cluster
     """
     health = 0.0
     strength = 0.0
@@ -115,22 +124,82 @@ def _camp_group_stats(group, design):
 
 
 # ---------------------------------------------------------------------------
+# Distances
+# ---------------------------------------------------------------------------
+# DistanceField.export_linear_buffer() is a row-major memoryview with one u16
+# per tile (index y * width + x): 0 at the roots, 65535 for unreached tiles.
+# The BFS is capped at MAX_DIST, so anything above that is "unreachable".
+
+def _bfs(impassable, roots, destinations, max_distance=MAX_DIST):
+    """Distance buffer from `roots` around `impassable` tiles.
+
+    The search stops once every tile of `destinations` is reached, or at
+    `max_distance` steps (the other tiles are left unreached), which is much
+    cheaper than flooding the map.
+
+    Every node's tiles (spawn region, camp spawn tiles, altar access tiles) are
+    walkable by construction, so `impassable` can be used as is.
+    """
+    if cambc.fuel_remaining() < FUEL_RESERVE:
+        raise RuntimeError("draft out of fuel while building the lookup tables")
+    field = cambc.DistanceField()
+    field.compute_to(impassable, roots, destinations, cambc.Bitboard(), max_distance)
+    return field.export_linear_buffer()
+
+
+def _gather(buf, indexes):
+    """Tuple of buf[i] for i in indexes, in one native call when possible."""
+    if not indexes:
+        return ()
+    if len(indexes) == 1:                  # itemgetter(i) would return a scalar
+        return (buf[indexes[0]],)
+    return itemgetter(*indexes)(buf)
+
+
+class _CampReader:
+    """Reads, from a distance buffer, the distance to every camp as one bytes row."""
+
+    def __init__(self, camp_nodes, width):
+        tiles = [[p.y * width + p.x for p in n["tiles"].positions()] for n in camp_nodes]
+        count = len(tiles)
+        # Camps have 1..K tiles: pad every camp to K tiles, laid out in K blocks
+        # of `count` indices (block k = k-th tile of every camp), so that the K
+        # blocks zip into per-camp minimums natively.
+        self.count = count
+        blocks = max([len(t) for t in tiles]) if count else 0
+        self.blocks = [[t[k] if k < len(t) else t[0] for t in tiles] for k in range(blocks)]
+        self.cap = [UNREACHABLE] * count
+
+    def read(self, buf, start=0):
+        """Distances to camps start.. as bytes (65535 = unreached -> 255)."""
+        if start >= self.count:
+            return b""
+        vals = [_gather(buf, block[start:]) for block in self.blocks]
+        if len(vals) > 1:
+            vals = map(min, *vals)
+        else:
+            vals = vals[0]
+        return bytes(map(min, vals, self.cap))
+
+# ---------------------------------------------------------------------------
 # Lookup tables
 # ---------------------------------------------------------------------------
 
 def build_lookup_tables():
     """Build the raw data of both lookup tables.
 
-    Returns (nodes, camp_stats, distances):
+    Returns (nodes, camp_stats, encoding, rows, nearest):
       nodes:       list of dicts {label, type, id, tiles}; index i is row i and
-                   column i of Lookup Table 1. Camp nodes also have gems/gold
-                   and altar nodes have coords.
+                   column i of Lookup Table 1. Camp nodes also have gems/gold/
+                   gold_only and altar nodes have coords.
       camp_stats:  Lookup Table 2, {group id: {id, coords, health, damage}},
                    one record per camp group, with the same id as the "M<id>"
                    node.
-      distances:   square matrix of shortest path distances as byte values:
-                   0 on the diagonal, UNREACHABLE (255) if there is no path
-                   (or it is longer than 254 steps).
+      encoding, rows, nearest: the distances, in the form lookup_codec.encode()
+                   takes. rows: upper triangle over S + camps, one bytes row
+                   per node (255 = no path or longer than 254 steps).
+                   nearest: (altar id, distance) of the nearest altar of S and
+                   of every camp. No other altar distance is computed.
 
     Lookup Table 1 itself (priority scores for camp destinations, distances
     otherwise) is derived from these by lookup_codec: use
@@ -175,40 +244,62 @@ def build_lookup_tables():
 
     _mark("altars")
 
-    size = len(nodes)
-    distances = [[UNREACHABLE] * size for _ in range(size)]
-    for i in range(size):
-        distances[i][i] = 0
+    camps = [n for n in nodes if n["type"] == "camp"]
+    altars = [n for n in nodes if n["type"] == "altar"]
+    profiles = {lookup_codec.profile_key(n, camp_stats[n["id"]]) for n in camps}
+    encoding = lookup_codec.choose_encoding(len(camps), len(profiles), len(altars),
+                                            sorted(camp_stats) != list(range(len(camps))))
+    if encoding is None:
+        raise ValueError("too many camps for the draft memory: %d camps, %d altars"
+                         % (len(camps), len(altars)))
 
-    # Path distances between tile sets are symmetric, so only the pairs i < j
-    # are searched (one BFS per node except the last) and mirrored. The spawn
-    # is node 0 and therefore only ever a source, never scanned as a
-    # destination. Tile lists are extracted once, not once per pair. Roots are
-    # at distance 0, so overlapping tile sets give distance 0 on their own.
-    dst_tiles = [None] + [n["tiles"].positions() for n in nodes[1:]]
-    for i in range(size - 1):
-        roots = nodes[i]["tiles"]
-        if roots.is_empty():
-            continue  # stays unreachable
-        field = cambc.DistanceField()
-        visited = cambc.Bitboard()
-        field.compute(impassable & ~roots, roots, visited, MAX_DIST)
-        visited |= roots
-        is_visited = visited.is_set
-        get = field.get
-        row_i = distances[i]
-        for j in range(i + 1, size):
-            best = UNREACHABLE
-            for p in dst_tiles[j]:
-                if is_visited(p):
-                    d = get(p)
-                    if d < best:
-                        best = d
-            row_i[j] = distances[j][i] = best
+    width = gm.width()
+    reader = _CampReader(camps, width)
+    spawn_tiles = [p.y * width + p.x for p in spawn.positions()]
+
+    # Path distances between tile sets are symmetric, so only the upper
+    # triangle over S + camps is searched: row i = distances from node i to the
+    # camps after it, from one BFS per source. Roots are at distance 0, so
+    # overlapping tile sets give distance 0 on their own. Altars are not part of
+    # the triangle: see the nearest-altar search below.
+    # Each search only needs to reach its destinations: camps_from[k] = tiles of
+    # camps k.. (built natively).
+    camps_from = [cambc.Bitboard()]
+    for node in reversed(camps):
+        camps_from.insert(0, camps_from[0] | node["tiles"])
+
+    rows = [reader.read(_bfs(impassable, spawn, camps_from[0]))]          # S -> camps
+    for k, node in enumerate(camps):                                      # camp k -> later camps
+        if k + 1 < len(camps):
+            rows.append(reader.read(_bfs(impassable, node["tiles"], camps_from[k + 1]), k + 1))
+        else:
+            rows.append(b"")
 
     _mark("bfs")
+
+    # Nearest altar of S and of every camp. One search per altar, run *from* the
+    # altar and read at S and the camps. Each (distance, altar id) pair is packed
+    # in one number, distance * 256 + id, so that min() keeps the nearest altar
+    # (and its id) natively. A search can never improve a source farther away
+    # than that source's current best, so it stops at the largest current best:
+    # most searches, after the first, are cut short.
+    count = len(camps) + 1
+    shift = [256] * count
+    best = [UNREACHABLE * 256] * count                                    # distance 255, no altar
+    reach = camps_from[0] | spawn
+    bound = MAX_DIST
+    for i, node in enumerate(altars):
+        buf = _bfs(impassable, node["tiles"], reach, bound)
+        spawn_dist = min(min(_gather(buf, spawn_tiles)), UNREACHABLE)
+        dists = bytes([spawn_dist]) + reader.read(buf)
+        keys = map(add, map(mul, dists, shift), [i + 1] * count)
+        best = list(map(min, best, keys))
+        bound = min(MAX_DIST, max(best) // 256)
+    nearest = list(zip(bytes(map(mod, best, shift)), bytes(map(floordiv, best, shift))))
+
+    _mark("altars-nearest")
     _validate(nodes, camp_stats)
-    return nodes, camp_stats, distances
+    return nodes, camp_stats, encoding, rows, nearest
 
 
 def _validate(nodes, camp_stats):
@@ -239,25 +330,34 @@ def play():
 
 
 def prepare_lookup_tables():
-    """Build + encode the lookup tables the first time it is called."""
+    """Build + encode the lookup tables the first time it is called.
+
+    Never raises: on any failure (too many camps for 1024 bytes, out of fuel...)
+    the draft memory stays empty, the champions are still picked, and the bots
+    fall back to their default targets.
+    """
     global NODES, CAMP_STATS, ENCODED, _prepared
     if _prepared:
         return
     _prepared = True
     fuel_start = cambc.fuel_remaining()
     try:
-        NODES, CAMP_STATS, distances = build_lookup_tables()
-        ENCODED = lookup_codec.encode(NODES, distances, CAMP_STATS,
-                                      VALUE_PRIORITY, GOLD_PRIORITY, symmetric=True,
-                                      gold_only_value=GOLD_ONLY_VALUE)
+        NODES, CAMP_STATS, encoding, rows, nearest = build_lookup_tables()
+        ENCODED = lookup_codec.encode(NODES, CAMP_STATS, encoding, rows, nearest,
+                                      VALUE_PRIORITY, GOLD_PRIORITY, GOLD_ONLY_VALUE)
         _mark("encode")
         # A single print: printing also costs fuel.
-        stages = []
-        prev = fuel_start
-        for name, left in _fuel_marks:
-            stages.append((name, prev - left))
-            prev = left
-        log("Lookup tables:", len(NODES), "nodos,", len(ENCODED), "bytes. Fuel inicio",
-            fuel_start, "por fase", stages)
+        log("Lookup tables:", len(NODES), "nodos, codificacion", encoding, ",", len(ENCODED),
+            "bytes.", _fuel_report(fuel_start))
     except Exception as e:
-        log("Error construyendo lookup tables:", repr(e))
+        ENCODED = b""
+        log("Error construyendo lookup tables:", repr(e), _fuel_report(fuel_start))
+
+
+def _fuel_report(fuel_start):
+    stages = []
+    prev = fuel_start
+    for name, left in _fuel_marks:
+        stages.append((name, prev - left))
+        prev = left
+    return "Fuel inicio %d por fase %s" % (fuel_start, stages)

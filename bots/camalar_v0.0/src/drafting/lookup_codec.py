@@ -8,24 +8,41 @@ recomputed by the decoder from the stored path distances, camp rewards and the
 VALUE_PRIORITY / GOLD_PRIORITY constants used by the draft, so bots see exactly
 the same matrix the draft built.
 
-Layout (little endian):
-
-    header   2s  magic b"LT"
-             B   version
-             B   flags            bit 0: distances are symmetric, only the
-                                  upper triangle (i < j) is stored
-             B   n_camps
-             B   n_altars
-             d   VALUE_PRIORITY
-             d   GOLD_PRIORITY
-             d   gold-only value  (value of a camp made only of gold clusters)
-    camps    n_camps  * (H id, B x, B y, H health, H damage, H gems, H gold,
-                         B gold_only)
-    altars   n_altars * (B x, B y)               altar ids are 1..n_altars
-    dists    one byte per entry, 255 = unreachable, otherwise min(dist, 254)
-
 Node order (matrix rows and columns): S, camps in stored order, altars in
 stored order. Labels are "S", "M<id>" and "A<id>".
+
+What is stored (everything else reads as math.inf, "not stored"):
+
+  * the path distance between every pair of nodes among S and the camps
+    (upper triangle only, the table is symmetric);
+  * for S and for every camp, its NEAREST altar and the distance to it.
+    There are no other altar distances (no altar-altar, and no camp-altar or
+    spawn-altar pairs except the nearest one).
+
+Layout (little endian):
+
+    header    2s magic b"LT"
+              B  version
+              B  flags        bit 0 NIBBLE, bit 1 EXPLICIT_IDS
+              B  n_camps
+              B  n_altars
+              B  n_profiles
+              d  VALUE_PRIORITY
+              d  GOLD_PRIORITY
+              d  gold-only value  (value of a camp made only of gold clusters)
+    profiles  n_profiles * (H health, H damage, H gems, H gold, B gold_only)
+              Distinct camp statistics; camps point to them (many camps share one).
+    camps     n_camps * ([H id,] B x, B y, B profile)
+              The id is only stored with EXPLICIT_IDS; otherwise camp k has id k.
+    altars    n_altars * (B x, B y)                altar ids are 1..n_altars
+    dists     upper triangle over S + camps, row by row (i < j). One byte per
+              entry (255 = unreachable, otherwise min(dist, 254)), or with
+              NIBBLE 4 bits per entry, two per byte (first entry in the high
+              nibble): a quantised distance, see NIBBLE_VALUES (15 = unreachable,
+              max 45). Scores are then approximate. Exact is used when it fits
+              in 1024 bytes, NIBBLE otherwise (see choose_encoding()).
+    nearest   (n_camps + 1) * (B altar id, B distance): S first, then the camps.
+              Exact distance byte; altar id 0 / distance 255 = no altar reachable.
 
 Fuel: Python is expensive inside the sandbox (roughly 1e4 fuel per simple loop
 iteration), so both directions avoid per-entry Python loops: the distance block
@@ -36,17 +53,28 @@ import math
 import struct
 
 MAGIC = b"LT"
-VERSION = 2
+VERSION = 4
 MAX_SIZE = 1024
 INF_BYTE = 255
 MAX_DIST = 254
 U16_MAX = 65535
 
-_HEADER = struct.Struct("<2sBBBBddd")
-_CAMP = struct.Struct("<HBBHHHHB")
+_HEADER = struct.Struct("<2sBBBBBddd")
+_PROFILE = struct.Struct("<HHHHB")
 _ALTAR = struct.Struct("<BB")
 
-FLAG_SYMMETRIC = 1
+FLAG_NIBBLE = 1
+FLAG_EXPLICIT_IDS = 2
+
+ENC_EXACT = 0
+ENC_NIBBLE = 1
+
+# Compact distance encoding (4 bits per entry): code -> representative distance.
+# Code 15 means unreachable. Distances above 45 are stored as 45.
+NIBBLE_VALUES = (0, 1, 2, 3, 4, 5, 6, 8, 10, 12, 15, 19, 24, 32, 45)
+NIBBLE_INF = 15
+# How many exact distances (0, 1, 2, ...) are rounded to each code; sums to 255.
+_NIBBLE_RUNS = (1, 1, 1, 1, 1, 1, 2, 1, 2, 3, 3, 5, 6, 11, 216)
 
 
 def camp_priority(gems, gold, dist, value_priority, gold_priority,
@@ -70,17 +98,31 @@ def _u16(value):
     return max(0, min(U16_MAX, int(round(value))))
 
 
-def _dist_byte(dist):
-    if dist == math.inf:
-        return INF_BYTE
-    return max(0, min(MAX_DIST, int(dist)))
-
-
 # ---------------------------------------------------------------------------
 # Encoder
 # ---------------------------------------------------------------------------
 
-def encode(nodes, distances, camp_stats, value_priority, gold_priority, symmetric=None,
+def profile_key(node, stats):
+    """Statistics of a camp that can be shared between camps: the stored profile."""
+    return (_u16(stats["health"]), _u16(stats["damage"]),
+            _u16(node["gems"]), _u16(node["gold"]),
+            1 if node.get("gold_only") else 0)
+
+
+def choose_encoding(n_camps, n_profiles, n_altars=0, explicit_ids=False):
+    """ENC_EXACT, ENC_NIBBLE (smallest that fits in 1024 bytes), or None."""
+    size = (_HEADER.size + n_profiles * _PROFILE.size
+            + n_camps * (5 if explicit_ids else 3) + n_altars * _ALTAR.size
+            + 2 * (n_camps + 1))
+    entries = (n_camps + 1) * n_camps // 2
+    if size + entries <= MAX_SIZE:
+        return ENC_EXACT
+    if size + (entries + 1) // 2 <= MAX_SIZE:
+        return ENC_NIBBLE
+    return None
+
+
+def encode(nodes, camp_stats, encoding, tri_rows, nearest, value_priority, gold_priority,
            gold_only_value=0.0):
     """Encode the lookup tables as bytes.
 
@@ -88,58 +130,95 @@ def encode(nodes, distances, camp_stats, value_priority, gold_priority, symmetri
         nodes: node dicts in matrix order (S first, then camps, then altars).
                Camp nodes need "id", "gems", "gold" and optionally "gold_only"
                (value gold_only_value / dist); altar nodes need "coords".
-        distances: square matrix of raw path distances. Entries are either
-               math.inf / numbers, or already bytes values (0..254, 255 =
-               unreachable), which is the cheap path.
         camp_stats: {camp id: {"coords", "health", "damage"}}.
+        encoding: ENC_EXACT or ENC_NIBBLE (see choose_encoding()).
+        tri_rows: list of n_camps + 1 bytes objects: row i holds the distances
+               from node i (S, then the camps) to nodes i+1 .. n_camps, each
+               0..254 or 255 for unreachable.
+        nearest: list of n_camps + 1 (altar id or 0, distance byte): the nearest
+               altar of S, then of every camp.
         value_priority, gold_priority: constants used for the priority score.
-        symmetric: True if distances[i][j] == distances[j][i] is guaranteed
-               (skips the check); None to check.
 
     Raises ValueError if the result exceeds the 1024 byte draft memory.
     """
-    size = len(nodes)
-    if size == 0 or nodes[0]["type"] != "spawn":
-        raise ValueError("first node must be the spawn")
     camps = [n for n in nodes if n["type"] == "camp"]
     altars = [n for n in nodes if n["type"] == "altar"]
-    if len(camps) > 255 or len(altars) > 255 or size != 1 + len(camps) + len(altars):
+    n_camps, n_altars = len(camps), len(altars)
+    if n_camps > 255 or n_altars > 255 or len(nodes) != 1 + n_camps + n_altars:
         raise ValueError("bad node counts")
     # Order is guaranteed by the builder (spawn, camps, altars); check the ends only.
-    if camps and nodes[1]["type"] != "camp" or altars and nodes[-1]["type"] != "altar":
+    if nodes[0]["type"] != "spawn" or (camps and nodes[1]["type"] != "camp") \
+            or (altars and nodes[-1]["type"] != "altar"):
         raise ValueError("nodes must be ordered: spawn, camps, altars")
+    if len(nearest) != n_camps + 1 or len(tri_rows) != n_camps + 1:
+        raise ValueError("need one distance row and one nearest altar per node")
 
-    # Rows of the distance block that will be stored.
-    if symmetric is None:
-        symmetric = all(_dist_byte(distances[i][j]) == _dist_byte(distances[j][i])
-                        for i in range(size) for j in range(i + 1, size))
-    rows = []
-    for i in range(size):
-        row = distances[i][i + 1:] if symmetric else distances[i]
-        try:
-            rows.append(bytes(row))          # fast path: already 0..255 ints
-        except (TypeError, ValueError):
-            rows.append(bytes([_dist_byte(d) for d in row]))
-
-    parts = [_HEADER.pack(MAGIC, VERSION, FLAG_SYMMETRIC if symmetric else 0,
-                          len(camps), len(altars),
-                          float(value_priority), float(gold_priority),
-                          float(gold_only_value))]
+    # Camp statistics shared between camps (profiles).
+    explicit_ids = [n["id"] for n in camps] != list(range(n_camps))
+    profiles = {}
+    camp_flat = []
     for node in camps:
         stats = camp_stats[node["id"]]
+        profile = profile_key(node, stats)
+        index = profiles.get(profile)
+        if index is None:
+            index = profiles[profile] = len(profiles)
+        if explicit_ids:
+            camp_flat.append(node["id"])
         x, y = stats["coords"]
-        parts.append(_CAMP.pack(node["id"], x, y, _u16(stats["health"]), _u16(stats["damage"]),
-                                _u16(node["gems"]), _u16(node["gold"]),
-                                1 if node.get("gold_only") else 0))
+        camp_flat += (x, y, index)
+    if len(profiles) > 255:
+        raise ValueError("too many camp profiles")
+
+    flags = FLAG_EXPLICIT_IDS if explicit_ids else 0
+    if encoding == ENC_NIBBLE:
+        flags |= FLAG_NIBBLE
+
+    parts = [_HEADER.pack(MAGIC, VERSION, flags, n_camps, n_altars, len(profiles),
+                          float(value_priority), float(gold_priority), float(gold_only_value))]
+    for profile in profiles:               # dicts keep insertion order = index order
+        parts.append(_PROFILE.pack(*profile))
+    parts.append(struct.pack("<" + ("HBBB" if explicit_ids else "BBB") * n_camps, *camp_flat))
     for node in altars:
         x, y = node["coords"]
         parts.append(_ALTAR.pack(x, y))
-    parts.extend(rows)
+
+    dists = b"".join(tri_rows)
+    if len(dists) != (n_camps + 1) * n_camps // 2:
+        raise ValueError("distance triangle has %d entries, expected %d"
+                         % (len(dists), (n_camps + 1) * n_camps // 2))
+    if flags & FLAG_NIBBLE:
+        dists = _pack_nibbles(dists.translate(_to_code()))
+    parts.append(dists)
+
+    flat = []
+    for altar_id, dist in nearest:
+        flat += (altar_id, dist)
+    parts.append(struct.pack("<" + "BB" * (n_camps + 1), *flat))
 
     out = b"".join(parts)
     if len(out) > MAX_SIZE:
         raise ValueError("encoded lookup tables take %d bytes (max %d)" % (len(out), MAX_SIZE))
     return out
+
+
+def _to_code():
+    """256-byte table: exact distance byte -> 4-bit code (255 -> 15 unreachable)."""
+    table = b"".join([bytes([code]) * run for code, run in enumerate(_NIBBLE_RUNS)])
+    return table + bytes([NIBBLE_INF])
+
+
+def _pack_nibbles(codes):
+    """Pack 4-bit codes two per byte (first code in the high nibble)."""
+    if len(codes) % 2:
+        codes += b"\x00"
+    if not codes:
+        return b""
+    high = int.from_bytes(codes[0::2], "big")
+    low = int.from_bytes(codes[1::2], "big")
+    # Every byte of `high` is < 16, so a whole-integer shift moves each byte's
+    # code into its own high nibble without crossing byte boundaries.
+    return ((high << 4) | low).to_bytes(len(codes) // 2, "big")
 
 
 # ---------------------------------------------------------------------------
@@ -150,28 +229,34 @@ class LookupTables:
     """Decoded lookup tables. Matrix entries are computed on demand.
 
     nodes:       list of dicts {label, type, id, ...} in matrix order. Camp nodes
-                 also have "coords", "gems", "gold"; altar nodes have "coords".
+                 also have "coords", "gems", "gold", "gold_only"; altar nodes
+                 have "coords".
     camp_stats:  Lookup Table 2, {camp id: {id, coords, health, damage}}.
     matrix:      Lookup Table 1 (built lazily, in full, on first access).
                  matrix[i][j] is the priority score if node j is a camp, else
-                 the path distance; math.inf when unreachable for non camp
-                 destinations, 0.0 for unreachable camps and the diagonal.
-    distances:   raw path distances (lazy; math.inf if unreachable, 0 diagonal).
+                 the path distance; math.inf when unreachable or not stored
+                 (altar-altar, and every camp/spawn-altar pair except the
+                 nearest one) for non camp destinations, 0.0 for unreachable
+                 camps and the diagonal.
+    distances:   raw path distances (lazy; math.inf if unreachable or not
+                 stored, 0 diagonal).
 
-    Prefer entry() / distance() / best_camps_from(), which only touch what they
-    need.
+    Prefer entry() / distance() / best_camps_from() / nearest_altar(), which
+    only touch what they need.
     """
 
-    def __init__(self, nodes, camp_stats, dist_block, symmetric,
+    def __init__(self, nodes, camp_stats, dist_block, nibble, nearest,
                  value_priority, gold_priority, gold_only_value=0.0):
         self.nodes = nodes
         self.camp_stats = camp_stats
         self._dist = dist_block
-        self._symmetric = symmetric
+        self._nibble = nibble
+        self._nearest = nearest            # [(altar id, dist byte)]: S, then camps
         self._vp = value_priority
         self._gp = gold_priority
         self._gov = gold_only_value
         self._size = len(nodes)
+        self._tri = sum([1 for n in nodes if n["type"] == "camp"]) + 1   # S + camps
         self._index = {n["label"]: i for i, n in enumerate(nodes)}
         self._matrix = None
         self._distances = None
@@ -179,16 +264,25 @@ class LookupTables:
     # -- raw access by index -------------------------------------------------
 
     def dist_at(self, i, j):
-        """Raw path distance between node indices (math.inf if unreachable)."""
+        """Raw path distance between node indices (math.inf if unreachable or not stored)."""
         if i == j:
             return 0
-        size = self._size
-        if self._symmetric:
-            if i > j:
-                i, j = j, i
-            pos = i * (size - 1) - i * (i - 1) // 2 + (j - i - 1)
-        else:
-            pos = i * size + j
+        if i > j:
+            i, j = j, i
+        tri = self._tri
+        if j >= tri:
+            # j is an altar: only the nearest altar of S / each camp is stored.
+            if i >= tri:
+                return math.inf
+            altar_id, d = self._nearest[i]
+            if altar_id != j - tri + 1:
+                return math.inf
+            return math.inf if d == INF_BYTE else d
+        pos = i * (tri - 1) - i * (i - 1) // 2 + (j - i - 1)
+        if self._nibble:
+            b = self._dist[pos >> 1]
+            code = b & 15 if pos & 1 else b >> 4
+            return math.inf if code == NIBBLE_INF else NIBBLE_VALUES[code]
         b = self._dist[pos]
         return math.inf if b == INF_BYTE else b
 
@@ -239,6 +333,16 @@ class LookupTables:
     def altar_labels(self):
         return [n["label"] for n in self.nodes if n["type"] == "altar"]
 
+    def nearest_altar(self, label):
+        """(altar label, distance) of the altar closest to S or to a camp, or None."""
+        i = self._index[label]
+        if i >= self._tri:
+            return None                    # altars have no stored altar distances
+        altar_id, d = self._nearest[i]
+        if altar_id == 0 or d == INF_BYTE:
+            return None
+        return "A%d" % altar_id, d
+
     def camp_scores(self, src, damage, health):
         """{camp label: score} for every camp except src (node -> camp).
 
@@ -274,40 +378,55 @@ class LookupTables:
 def decode(data):
     """Decode bytes produced by encode(); raises ValueError if malformed.
 
-    Trailing bytes after the distance block are ignored (the engine may pad
-    the draft memory).
+    Trailing bytes after the tables are ignored (the engine pads the draft
+    memory to 1024 bytes).
     """
     data = bytes(data)
     if len(data) < _HEADER.size:
         raise ValueError("lookup tables too short (%d bytes)" % len(data))
-    magic, version, flags, n_camps, n_altars, value_priority, gold_priority, gold_only_value = \
-        _HEADER.unpack_from(data, 0)
+    (magic, version, flags, n_camps, n_altars, n_profiles,
+     value_priority, gold_priority, gold_only_value) = _HEADER.unpack_from(data, 0)
     if magic != MAGIC or version != VERSION:
         raise ValueError("not lookup tables (bad magic/version, %d bytes)" % len(data))
     pos = _HEADER.size
 
+    profiles = [_PROFILE.unpack_from(data, pos + k * _PROFILE.size) for k in range(n_profiles)]
+    pos += n_profiles * _PROFILE.size
+
+    explicit_ids = bool(flags & FLAG_EXPLICIT_IDS)
+    camp_fmt = struct.Struct("<" + ("HBBB" if explicit_ids else "BBB"))
     nodes = [{"label": "S", "type": "spawn", "id": 0}]
     camp_stats = {}
-    for _ in range(n_camps):
-        cid, x, y, health, damage, gems, gold, gold_only = _CAMP.unpack_from(data, pos)
-        pos += _CAMP.size
+    for k in range(n_camps):
+        rec = camp_fmt.unpack_from(data, pos + k * camp_fmt.size)
+        cid = rec[0] if explicit_ids else k
+        x, y, profile = rec[-3:]
+        health, damage, gems, gold, gold_only = profiles[profile]
         nodes.append({"label": "M%d" % cid, "type": "camp", "id": cid,
                       "coords": (x, y), "gems": gems, "gold": gold,
                       "gold_only": bool(gold_only)})
         camp_stats[cid] = {"id": cid, "coords": (x, y), "health": health, "damage": damage}
+    pos += n_camps * camp_fmt.size
     for n in range(1, n_altars + 1):
         x, y = _ALTAR.unpack_from(data, pos)
         pos += _ALTAR.size
         nodes.append({"label": "A%d" % n, "type": "altar", "id": n, "coords": (x, y)})
 
-    size = len(nodes)
-    symmetric = bool(flags & FLAG_SYMMETRIC)
-    expected = size * (size - 1) // 2 if symmetric else size * size
-    if len(data) - pos < expected:
+    nibble = bool(flags & FLAG_NIBBLE)
+    expected = (n_camps + 1) * n_camps // 2
+    if nibble:
+        expected = (expected + 1) // 2
+    extras = 2 * (n_camps + 1)
+    if len(data) - pos < expected + extras:
         raise ValueError("lookup tables have wrong distance block size (%d bytes, need %d)"
-                         % (len(data) - pos, expected))
+                         % (len(data) - pos, expected + extras))
+    block = data[pos:pos + expected]
+    pos += expected
 
-    return LookupTables(nodes, camp_stats, data[pos:pos + expected], symmetric,
+    flat = struct.unpack_from("<" + "BB" * (n_camps + 1), data, pos)
+    nearest = list(zip(flat[0::2], flat[1::2]))
+
+    return LookupTables(nodes, camp_stats, block, nibble, nearest,
                         value_priority, gold_priority, gold_only_value)
 
 
