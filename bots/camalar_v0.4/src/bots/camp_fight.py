@@ -21,7 +21,9 @@ import bots.helper as helper
 from bots.common import (
     SQUAD, NONE, CAPTURE_PRIORITY, full_mask, log, my_index, safe_move,
     ARRIVED_BYTE, DEAD_BYTE, MILESTONES_BYTE, UNSYNC_BYTE,
-    TARGET_ID_BYTE, CAPTURE_ID_BYTE, CAPTURER_BYTE, PLAN_SEQ_BYTE,
+    TARGET_ID_BYTE, CAPTURE_ID_BYTE,
+    get_capturer, set_capturer, get_plan_seq, bump_plan_seq, is_away, set_away, away_mask,
+    REPLAN_REQUEST_BIT, REPLANNED_BIT, near_enemy_base,
     _set_flag,
 )
 from drafting import lookup_codec
@@ -38,6 +40,8 @@ CAPTURE_STALE = 20            # a pending capture older than this yields to the 
 CAPTURE_TIMEOUT = 60          # rounds a (camp, capturer) pair may stay pending before it is dropped
 RESPAWN_GRACE = 2             # rounds in "Respawning" without a reward before the capture is dropped
 IDLE_RECALL_TURNS = 4         # turns without a target (and nothing to capture) before recalling home
+REPLAN_COOLDOWN = 50          # rounds an abandoned (re-planned) camp is not picked again
+REPLAN_FAR_DIST = 20          # after a chase, re-plan when the target camp is farther than this
 MILESTONE_GOLD = 150
 DEBUG_STATUS = False          # True: log a status line every 25 rounds (shared memory, health...)
 
@@ -67,15 +71,18 @@ def report_dead(dead):
     _set_flag(DEAD_BYTE, dead)
     if dead:
         _set_flag(ARRIVED_BYTE, False)
+        set_away(False)         # a dead champion never leaves a stale AWAY bit
 
 
 def ensure_init():
     """Shared memory starts zeroed: put the "none" markers in until the first plan exists."""
     mem = cambc.shared_memory
-    if mem[PLAN_SEQ_BYTE] == 0:  # PLAN_SEQ is never 0 once a target has been published
-        for byte in (TARGET_ID_BYTE, CAPTURE_ID_BYTE, CAPTURER_BYTE):
+    if get_plan_seq() == 0:  # PLAN_SEQ is never 0 once a target has been published
+        for byte in (TARGET_ID_BYTE, CAPTURE_ID_BYTE):
             if mem[byte] != NONE:
                 mem[byte] = NONE
+        if get_capturer() != NONE:      # a zeroed byte decodes as Ryth, not as "none"
+            set_capturer(NONE)
 
 
 # ------------------------------------------------------------------ camp tables
@@ -109,6 +116,21 @@ def camp_label(index):
     if camps is None or index >= len(camps[0]):
         return None
     return camps[0][index]
+
+
+_base_labels = None   # labels of the camps within ENEMY_BASE_RADIUS of the enemy spawn (static)
+
+
+def camps_near_enemy_base():
+    """Set of camp labels close to the enemy spawn region."""
+    global _base_labels
+    camps = _camps()
+    if camps is None:
+        return set()
+    if _base_labels is None:
+        _base_labels = {label for label, (x, y) in zip(camps[0], camps[1])
+                        if near_enemy_base(cambc.Vec2(x, y))}
+    return _base_labels
 
 
 def _camp_stats(target):
@@ -263,7 +285,7 @@ def has_arrived(target):
 # -------------------------------------------------------------------- squad plan
 
 def _alive_mask():
-    return full_mask() & ~cambc.shared_memory[DEAD_BYTE]
+    return full_mask() & ~cambc.shared_memory[DEAD_BYTE] & ~away_mask()
 
 
 def _synced_mask():
@@ -296,12 +318,15 @@ def squad_ready(target):
     full = full_mask()
     arrived = cambc.shared_memory[ARRIVED_BYTE] & full
     dead = cambc.shared_memory[DEAD_BYTE] & full
-    alive_count = bin(full & ~dead).count("1")
-    if (arrived | dead) == full and alive_count >= 2:
+    away = away_mask() & full
+    absent = dead | away
+    alive_count = bin(full & ~absent).count("1")
+    # With somebody away the shortcut is off: the present champions go through the value test.
+    if away == 0 and (arrived | dead) == full and alive_count >= 2:
         _engaged.add(key)
         return True
 
-    ready = arrived & ~dead
+    ready = arrived & ~absent
     stats = _camp_stats(target)
     if not ready or stats is None:
         return False
@@ -354,7 +379,7 @@ def designated_capturer(target, allowed):
     min_candidates = [m for m in valid_members if emblem_counts[m] == min_count]
 
     # Round-robin among tied candidates based on plan sequence
-    start = cambc.shared_memory[PLAN_SEQ_BYTE] % len(min_candidates)
+    start = get_plan_seq() % len(min_candidates)
     elected = min_candidates[start]
     return pick(elected)
 
@@ -402,7 +427,7 @@ def _reward_available(target):
 def clear_capture(capture_id):
     """Forget the pending capture (done, abandoned or timed out)."""
     cambc.shared_memory[CAPTURE_ID_BYTE] = NONE
-    cambc.shared_memory[CAPTURER_BYTE] = NONE
+    set_capturer(NONE)
     target = camp_position(capture_id)
     if target is not None:
         key = (target.x, target.y)
@@ -605,6 +630,7 @@ class SquadState:
         self.seen_seq = 0             # last PLAN_SEQ observed
         self.target_idx = NONE        # TARGET_ID as last observed
         self.next_pick_round = 0      # leader: do not retry a failed pick before this round
+        self.next_replan_round = 0    # leader: do not retry a failed re-plan before this round
         self.idle_turns = 0           # consecutive turns without a target
         self.arrived = False          # in position for TARGET_ID this turn
         self.gold_start = 0           # gold / milestones at the start of this turn (before purchases)
@@ -644,7 +670,7 @@ class SquadState:
         tid = cambc.shared_memory[TARGET_ID_BYTE]
         target = camp_position(tid) if tid != NONE else None
         if (target is not None and not self.on_capture_duty()
-                and not _retreating and not helper.is_saving()):
+                and not _retreating and not helper.is_saving() and not is_away()):
             try:
                 arrived = has_arrived(target)
             except Exception as error:
@@ -671,6 +697,8 @@ class SquadState:
         _cleared_latch.clear()
         if dead:
             _retreating = False
+        else:
+            set_away(True)              # recalling = not part of the camp team (cleared by hunt.rejoin)
         self.publish_sync()
 
     def start_recall(self, me):
@@ -689,7 +717,7 @@ class SquadState:
     def observe_plan(self):
         """React to TARGET_ID / PLAN_SEQ changes written by whoever saw them first."""
         mem = cambc.shared_memory
-        seq, tid = mem[PLAN_SEQ_BYTE], mem[TARGET_ID_BYTE]
+        seq, tid = get_plan_seq(), mem[TARGET_ID_BYTE]
         changed = False
         if self.rebase:
             self.rebase = False
@@ -702,7 +730,10 @@ class SquadState:
 
         prev = self.target_idx
         if prev != NONE and (tid == NONE or changed):
-            self._record_kill(prev)          # the previous camp is over: we move on from it
+            if changed and tid != NONE and mem[ARRIVED_BYTE] & REPLANNED_BIT:
+                pass                         # re-plan: the previous camp was abandoned, not killed
+            else:
+                self._record_kill(prev)      # the previous camp is over: we move on from it
         if changed and tid != NONE:
             target = camp_position(tid)
             if target is not None:           # a fresh fight: forget what we knew about it
@@ -726,7 +757,7 @@ class SquadState:
         if cid == NONE:
             self.capture_key = None
             return
-        capturer = mem[CAPTURER_BYTE]
+        capturer = get_capturer()
         key = (cid, capturer)
         if key != self.capture_key:
             self.capture_key = key
@@ -734,10 +765,10 @@ class SquadState:
         target = camp_position(cid)
         if target is None:
             clear_capture(cid)
-        elif capturer >= len(SQUAD) or cambc.shared_memory[DEAD_BYTE] & (1 << capturer):
+        elif capturer >= len(SQUAD) or mem[DEAD_BYTE] & (1 << capturer) or is_away(capturer):
             new = elect_capturer(target)
             if new != NONE:
-                mem[CAPTURER_BYTE] = new
+                set_capturer(new)
                 log("capturer replaced by", new)
         elif cambc.round_number() - self.capture_since > CAPTURE_TIMEOUT:
             log("capture timed out", cid, "capturer", capturer, "flags", mem[DEAD_BYTE], "round", cambc.round_number())
@@ -760,16 +791,22 @@ class SquadState:
 
     def on_capture_duty(self):
         mem = cambc.shared_memory
-        return mem[CAPTURE_ID_BYTE] != NONE and mem[CAPTURER_BYTE] == my_index()
+        return mem[CAPTURE_ID_BYTE] != NONE and get_capturer() == my_index()
 
     # ---------------------------------------------------------------- leader
 
     def leader_pick(self):
-        """Leader only: choose the next camp when TARGET_ID is free and publish it."""
+        """Leader only: choose the next camp when TARGET_ID is free (or a re-plan was requested) and publish it."""
         mem = cambc.shared_memory
-        if mem[TARGET_ID_BYTE] != NONE or leader_index() != my_index():
+        if leader_index() != my_index():
             return
-        if cambc.round_number() < self.next_pick_round:
+        replan = mem[TARGET_ID_BYTE] != NONE and bool(mem[ARRIVED_BYTE] & REPLAN_REQUEST_BIT)
+        if mem[TARGET_ID_BYTE] != NONE and not replan:
+            return
+        if not replan and cambc.round_number() < self.next_pick_round:
+            return
+        if replan and cambc.round_number() < self.next_replan_round:
+            mem[ARRIVED_BYTE] &= ~REPLAN_REQUEST_BIT & 0xFF     # failed recently: do not retry yet
             return
         tables = lookup_codec.load()
         camps = _camps()
@@ -779,16 +816,49 @@ class SquadState:
         pending = mem[CAPTURE_ID_BYTE]
         if pending != NONE and camp_label(pending) is not None:
             excluded = excluded | {camp_label(pending)}
-        picked = helper.pick_next_target(tables, self.node, excluded)
+
+        node = self.node
+        old_label = None
+        if replan:
+            # Drop the current camp (cooldown, NOT a kill) and pick the one closest to where the
+            # leader stands, never within ENEMY_BASE_RADIUS of the enemy spawn.
+            old_label = camp_label(mem[TARGET_ID_BYTE])
+            excluded = excluded | camps_near_enemy_base() | ({old_label} if old_label else set())
+            node = self.tribute_node(cambc.me())
+        picked = helper.pick_next_target(tables, node, excluded)
         if picked is None:
-            self.next_pick_round = cambc.round_number() + 3
+            if replan:                      # nothing better: keep the current target
+                mem[ARRIVED_BYTE] &= ~REPLAN_REQUEST_BIT & 0xFF
+                self.next_replan_round = cambc.round_number() + 10
+            else:
+                self.next_pick_round = cambc.round_number() + 3
             return
         label, coords = picked
+        if replan and old_label is not None:
+            self.cleared[old_label] = cambc.round_number() + REPLAN_COOLDOWN
         mem[TARGET_ID_BYTE] = camps[0].index(label)
-        mem[PLAN_SEQ_BYTE] = mem[PLAN_SEQ_BYTE] % 255 + 1
-        mem[ARRIVED_BYTE] = 0
-        log("Target", label, coords, "from", self.node, "seq", mem[PLAN_SEQ_BYTE])
+        bump_plan_seq()
+        mem[ARRIVED_BYTE] = REPLANNED_BIT if replan else 0
+        log("Target" if not replan else "RE-PLAN", label, coords, "from", node, "seq", get_plan_seq())
         self.observe_plan()
+
+    def request_replan(self, sight_pos, force=False):
+        """Ask the leader to drop TARGET_ID and pick another camp.
+
+        Only when the target camp or `sight_pos` (where enemies were seen) is within
+        ENEMY_BASE_RADIUS of the enemy spawn, unless `force` (a chase took us away from it).
+        """
+        mem = cambc.shared_memory
+        tid = mem[TARGET_ID_BYTE]
+        if tid == NONE or mem[ARRIVED_BYTE] & REPLAN_REQUEST_BIT:
+            return
+        target = camp_position(tid)
+        if target is None:
+            return
+        if not (force or near_enemy_base(target) or (sight_pos is not None and near_enemy_base(sight_pos))):
+            return
+        mem[ARRIVED_BYTE] |= REPLAN_REQUEST_BIT
+        log("replan requested: target", camp_label(tid), "sight", sight_pos)
 
     # ---------------------------------------------------------------- the turn
 
@@ -836,7 +906,7 @@ class SquadState:
         """Only the capturer stays on the spawn tiles (rewards are split among those present)."""
         mem = cambc.shared_memory
         cid = mem[CAPTURE_ID_BYTE]
-        if cid == NONE or mem[CAPTURER_BYTE] == my_index() or not me.can_move():
+        if cid == NONE or get_capturer() == my_index() or not me.can_move():
             return
         target = camp_position(cid)
         if target is None:
@@ -871,7 +941,7 @@ class SquadState:
             # contests it forever) must not block the loot of the camp just cleared.
             pending = mem[CAPTURE_ID_BYTE]
             if pending != NONE and cambc.round_number() - self.capture_since > CAPTURE_STALE:
-                log("stale capture dropped", camp_label(pending), "capturer", mem[CAPTURER_BYTE])
+                log("stale capture dropped", camp_label(pending), "capturer", get_capturer())
                 clear_capture(pending)
             # Capture whenever the reward is lying there. Which champion saw the monsters
             # alive is irrelevant (the one declaring the kill may have arrived late).
@@ -883,11 +953,11 @@ class SquadState:
                 capturer = elect_capturer(target, only=attackers)
                 if capturer != NONE:
                     mem[CAPTURE_ID_BYTE] = tid
-                    mem[CAPTURER_BYTE] = capturer
+                    set_capturer(capturer)
             mem[TARGET_ID_BYTE] = NONE
             mem[ARRIVED_BYTE] = 0
             self.arrived = False
-            log("cleared", camp_label(tid), "capturer", mem[CAPTURER_BYTE])
+            log("cleared", camp_label(tid), "capturer", get_capturer())
             self.observe_plan()
             self.leader_pick()
         if self.on_capture_duty():
@@ -975,7 +1045,7 @@ class SquadState:
         new = elect_capturer(target, exclude=1 << my_index())
         if new == NONE or new == my_index():
             return False
-        mem[CAPTURER_BYTE] = new
+        set_capturer(new)
         return True
 
     # ----------------------------------------------------------------- retreat
@@ -995,6 +1065,7 @@ class SquadState:
             if self.on_capture_duty() and not self.hand_over_capture():
                 return False                    # nobody else could capture: stay
             _retreating = True
+            set_away(True)                      # leaving: the team stops waiting for us
             log("retreating at health", me.health(), "/", me.max_health(), "round", cambc.round_number(),
                 "at", me.position(), "camps", len(camps))
         elif self.on_capture_duty():

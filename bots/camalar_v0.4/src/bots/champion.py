@@ -12,6 +12,7 @@ from bots.common import SQUAD, init_squad
 import bots.builds as builds
 from bots.builds import BUILDS
 import bots.helper as helper
+import bots.hunt as hunt          # no import cycle: hunt imports camp_fight/helper/common, never champion
 
 Team = cambc.Team
 
@@ -82,6 +83,11 @@ class ChampionBot:
         submitting_now = me.is_submitting_gems()
         just_tributed = self.was_submitting and not submitting_now and me.gem_count() == 0
         self.was_submitting = submitting_now
+
+        # Enemy champions around (fight / retreat / join a hunt): overrides the camp turn.
+        # Never interrupts a tribute in progress (checked inside hunt_turn).
+        if hunt.hunt_turn(me, st):
+            return
 
         # Carrying enough gems for the danger around: walk to an altar and tribute
         if st.save_gems(me):

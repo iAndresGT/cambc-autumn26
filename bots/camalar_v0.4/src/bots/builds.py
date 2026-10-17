@@ -42,6 +42,7 @@ BRUISER_FOCUS    = IT.BRUISER_SHARD_OF_FOCUS
 
 # All emblem indices in item_count() (odd indices from 1 to 41)
 EMBLEM_INDICES = tuple(range(1, 42, 2))
+SHARD_INDICES = tuple(range(0, 42, 2))
 
 
 def shard_to_emblem(shard: int) -> int:
@@ -51,7 +52,7 @@ def shard_to_emblem(shard: int) -> int:
 
 def count_completed_emblems(item_counts: list[int]) -> int:
     """Total count of completed emblems in an item_count() array."""
-    return sum(item_counts[i] for i in EMBLEM_INDICES)
+    return 5 * sum(item_counts[i] for i in EMBLEM_INDICES) + sum(item_counts[i] for i in SHARD_INDICES)
 
 
 # =============================================================================
@@ -68,11 +69,11 @@ BUILDS = {
     # Vendetta: Melee assassin/brawler (Strength & Health)
     CT.VENDETTA: {
         "items": [
-            POWER_STR,        # 1. Power: basic attack damage growth
+            POWER_STR,  
+            TREASURE_STR,      # 1. Power: basic attack damage growth
             DURABILITY_HP,    # 2. Durability: -10% incoming damage
             MONSTER_STR,      # 3. Monster: +10% damage to camps
-            JUNGLE_HP,        # 4. Jungle: -30% damage from camps
-            TREASURE_STR,     # 5. Treasure: +20% gold gained
+            JUNGLE_HP,        # 4. Jungle: -30% damage from camps 
             HOME_HP,          # 6. Home: recall in 3 turns instead of 5
             BRUISER_STR,      # 7. Bruiser: stat spread
         ],
@@ -84,10 +85,10 @@ BUILDS = {
     CT.RYTH: {
         "items": [
             DURABILITY_HP,    # 1. Durability: tankiness
-            POWER_HP,         # 2. Power: massive max health
-            MONSTER_HP,       # 3. Monster: camp damage
+            TREASURE_HP,         # 2. Power: massive max health
+            POWER_HP,       # 3. Monster: camp damage
             JUNGLE_HP,        # 4. Jungle: jungle damage reduction
-            TREASURE_HP,      # 5. Treasure: extra gold
+            MONSTER_HP,      # 5. Treasure: extra gold
             HOME_HP,          # 6. Home: quick recall
             BRUISER_HP,       # 7. Bruiser
         ],
@@ -98,15 +99,15 @@ BUILDS = {
     # Tavi: Ranged marksman / field shopper (Strength & Health)
     CT.TAVI: {
         "items": [
-            POWER_STR,        # 1. Power: attack damage
-            TREASURE_STR,     # 2. Treasure: accelerate gold
-            MONSTER_STR,      # 3. Monster: camp clearing
-            DURABILITY_HP,    # 4. Durability: defense
-            JUNGLE_HP,        # 5. Jungle: camp defense
+            POWER_FOCUS,        # 1. Power: attack damage
+            TREASURE_FOCUS,     # 2. Treasure: accelerate gold
+            MONSTER_HP,      # 3. Monster: camp clearing
+            DURABILITY_FOCUS,    # 4. Durability: defense
+            JUNGLE_FOCUS,        # 5. Jungle: camp defense
             HOME_HP,          # 6. Home: recall speed
-            BRUISER_STR,      # 7. Bruiser
+            BRUISER_FOCUS,      # 7. Bruiser
         ],
-        "repeat": POWER_STR,
+        "repeat": POWER_FOCUS,
         "field": True,       # Can buy in the field!
     },
 
@@ -114,10 +115,10 @@ BUILDS = {
     CT.CASSI: {
         "items": [
             POWER_FOCUS,      # 1. Power: spell focus
-            DURABILITY_HP,    # 2. Durability: survivability
-            MONSTER_FOCUS,    # 3. Monster: camp damage
-            TREASURE_FOCUS,   # 4. Treasure: gold
-            JUNGLE_HP,        # 5. Jungle: camp resistance
+            TREASURE_FOCUS,    # 2. Durability: survivability
+            MONSTER_HP,    # 3. Monster: camp damage
+            DURABILITY_FOCUS,   # 4. Treasure: gold
+            JUNGLE_FOCUS,        # 5. Jungle: camp resistance
             HOME_HP,          # 6. Home: recall
             BRUISER_FOCUS,    # 7. Bruiser
         ],
@@ -147,7 +148,7 @@ BUILDS = {
             DURABILITY_HP,    # 2. Durability: defense
             MONSTER_FOCUS,    # 3. Monster: camp clear
             TREASURE_FOCUS,   # 4. Treasure: gold
-            JUNGLE_HP,        # 5. Jungle: defense
+            JUNGLE_FOCUS,        # 5. Jungle: defense
             HOME_HP,          # 6. Home: recall
             BRUISER_FOCUS,    # 7. Bruiser
         ],

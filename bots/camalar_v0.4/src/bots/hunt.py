@@ -14,27 +14,57 @@ does not flip-flop every turn.
 Fight (fight_turn): focus one target (lethal first, then fastest to kill, gem
 carriers preferred), stun the most dangerous enemy, cast damage, attack, reset.
 Retreat (retreat_turn): stun chasers, run (walk or dash) to maximise distance
-from enemies while heading home, tribute if an altar is close, recall only when
-out of reach (damage cancels a recall).
+from enemies while heading home. Retreat is a persistent mode: once nothing is
+visible any more (retreat_no_enemies) the champion tributes, walks home or
+recalls, and rejoins the camp team at spawn with full health.
+
+"Away from the camp team" protocol: a champion that leaves to fight or retreat sets
+its AWAY bit in shared memory (see bots/common.py) and publishes a hunt zone. Allies
+that see an AWAY teammate join. Coming back clears the bit (rejoin()).
 """
 import cambc
 from cambc import game_map
 
 import bots.helper as helper
-from bots.common import ARRIVED_BYTE, log, safe_move, _set_flag
-from bots.camp_fight import step_towards, tiles_around, _excludes_walking
+from bots.common import (
+    ARRIVED_BYTE, TARGET_ID_BYTE, NONE, SQUAD, log, safe_move, _set_flag, _is_dead, near_enemy_base,
+    is_away, set_away, away_mask, is_away_name, get_zone, set_zone, clear_zone, zone_decode,
+)
+from bots.camp_fight import step_towards, tiles_around, _excludes_walking, camp_position, REPLAN_FAR_DIST
 
 Team = cambc.Team
+CT = cambc.ChampionType
 
-ENGAGE_RADIUS = 7        # enemies farther than this are ignored
+ENGAGE_RADIUS = 7        # enemies farther than this are ignored for the fight / retreat decision
 ALLY_RADIUS = 8          # allies farther than this from us are not counted as helping
 BASE_RATIO = 1.25        # power ratio needed to START a fight
 CONTINUE_RATIO = 0.9     # power ratio needed to KEEP fighting
 PANIC_HEALTH = 0.25      # own health fraction that forces a retreat
+PANIC_FRACTIONS = {CT.CASSI: 0.5, CT.ISSAC: 0.5}   # they die together: retreat earlier
 DANGER_PAD = 2           # tiles added to an enemy's attack range when building its danger zone
-SAFE_RECALL_DIST = 9     # start a recall only when every enemy is at least this far
+
+JOIN_MIN_HEALTH = 0.5    # joiner must have at least this fraction of max health
+JOIN_MAX_GEMS = 30       # joiner must carry fewer gems (a death would give them away)
+JOIN_MAX_DIST = 14       # joiner must be within this Chebyshev distance of the zone centre
+JOIN_TIMEOUT = 15        # rounds: stop walking to the zone after this long
+JOIN_QUIET_TURNS = 2     # on arrival with no enemy for this many turns -> rejoin
+FIGHT_CHASE_TURNS = 3    # after losing sight of enemies, chase the last known position this long, then rejoin
+REJOIN_HEALTH = 0.5      # below this, go heal (retreat mode) instead of rejoining
+RETREAT_QUIET_TURNS = 2  # no enemy seen for this many turns -> recall (or walk home if close)
+RECALL_MIN_DIST = 5      # if spawn is closer than this (path distance), walk instead of recalling
+PARTNER_GRACE = 3        # Cassi / Issac: rounds away before the partner being back makes us rejoin
 
 _last_fight_round = -10  # last round we decided to fight (for hysteresis)
+
+_mode = None             # None | "fight" | "join" | "retreat"  (AWAY with _mode None: camp_fight set it)
+_published = False       # this champion wrote HUNT_ZONE and must clear it
+_last_enemy_round = -99
+_last_enemy_pos = None   # Vec2: centroid of the last enemies seen
+_zone_target = None      # Vec2: zone centre latched when joining
+_join_round = 0
+_arrive_round = None     # round a joiner first stood next to the zone centre
+_away_round = 0          # round this champion went away (hunt-owned)
+_chased = False          # this hunt followed enemies out of sight (camp is re-planned on rejoin)
 
 
 # ------------------------------------------------------------------ unit stats
@@ -78,6 +108,11 @@ def visible_enemies(me):
             if u.pos.chebyshev_distance(pos) <= ENGAGE_RADIUS]
 
 
+def all_visible_enemies():
+    """Every enemy champion in vision (a bit farther than ENGAGE_RADIUS)."""
+    return _snap(cambc.champions(Team.ENEMY))
+
+
 def nearby_allies(me):
     """Allies in vision close enough to join, plus ourselves (deduplicated)."""
     pos = me.position()
@@ -104,8 +139,10 @@ def assess(me, enemies, allies):
     required -= min(0.30, sum(u.gems for u in enemies) / 150.0)   # prize
     required += min(0.40, sum(u.gems for u in allies) / 100.0)    # what we could lose
 
-    panic = me.health() < PANIC_HEALTH * me.max_health()
-    return (ratio >= required and not panic), ratio, required
+    panic = me.health() < PANIC_FRACTIONS.get(me.champion_name(), PANIC_HEALTH) * me.max_health()
+    # Never start or continue a fight too close to the enemy spawn (they respawn on top of us).
+    base = near_enemy_base(me.position())
+    return (ratio >= required and not panic and not base), ratio, required
 
 
 def should_fight(me=None):
@@ -282,7 +319,12 @@ def _dash_landings(me, blocked):
 
 
 def _escape(me, enemies):
-    """Move to the tile (walk or dash) that is farthest from enemies and closest to home.
+    """Run from the `enemies` units (see _escape_from)."""
+    return _escape_from(me, [u.pos for u in enemies])
+
+
+def _escape_from(me, epos):
+    """Move to the tile (walk or dash) that is farthest from `epos` and closest to home.
 
     Returns True when it moved. False means no tile is better than staying (cornered).
     """
@@ -291,7 +333,6 @@ def _escape(me, enemies):
     home = game_map.spawn_region(Team.ALLY) & ~blocked
     field = cambc.DistanceField()
     field.compute(blocked, home, cambc.Bitboard())
-    epos = [u.pos for u in enemies]
 
     def score(tile):
         d = field.get(tile)
@@ -336,54 +377,293 @@ def _stun_chaser(me, enemies):
     return False
 
 
+def _at_spawn(me):
+    return game_map.spawn_region(Team.ALLY).is_set(me.position())
+
+
 def retreat_turn(me, enemies, st):
-    pos = me.position()
-    if game_map.spawn_region(Team.ALLY).is_set(pos):
+    """Enemies in sight: stun a chaser and run. False = cornered / at home (caller fights)."""
+    if _at_spawn(me):
         return False                                # home: let the normal turn shop / heal
 
-    danger = _danger_zone(enemies)
-    nearest = min(u.pos.chebyshev_distance(pos) for u in enemies)
-
-    if not danger.is_set(pos) and nearest >= SAFE_RECALL_DIST:
-        # Out of reach: bank the gems if an altar is very close, else recall.
-        if me.gem_count() > 0 and helper.save_gems(st.tribute_node(me), force=True):
-            return True
-        if not me.is_recalling():
-            return st.start_recall(me)
-        return True
-
-    _stun_chaser(me, enemies)
-    if _escape(me, enemies):
+    # Enemies at the edge of vision matter for where to run, even if they are not engaged yet.
+    threats = all_visible_enemies() or enemies
+    _stun_chaser(me, threats)
+    if _escape(me, threats):
         return True
     return False                                    # cornered: caller fights
+
+
+def retreat_no_enemies(me, st):
+    """Retreat mode with nothing in sight: keep running, then tribute / walk home / recall.
+
+    Returns True when it spent the turn.
+    """
+    if _at_spawn(me):
+        return False                                # the rejoin rule decides
+    if _last_enemy_pos is not None and cambc.round_number() - _last_enemy_round < RETREAT_QUIET_TURNS:
+        if _escape_from(me, [_last_enemy_pos]):
+            return True
+
+    if me.gem_count() > 0 and helper.save_gems(st.tribute_node(me), force=True):
+        return True
+
+    blocked = _blocked()
+    home = game_map.spawn_region(Team.ALLY) & ~blocked
+    field = cambc.DistanceField()
+    field.compute(blocked, home, cambc.Bitboard())
+    dist = field.get(me.position())
+    if dist >= RECALL_MIN_DIST and st.start_recall(me):
+        return True
+    step_towards(me, blocked, home)                 # close to home (or the recall failed): walk
+    return True
+
+
+# ----------------------------------------------------------------------- entry
+
+def _centroid(units):
+    n = len(units)
+    return cambc.Vec2(round(sum(u.pos.x for u in units) / n), round(sum(u.pos.y for u in units) / n))
+
+
+def _reset_local_state():
+    """The AWAY bit was cleared behind our back (death): forget everything."""
+    global _mode, _published, _last_enemy_round, _last_enemy_pos, _zone_target, _join_round, _arrive_round
+    global _chased
+    if _published:
+        clear_zone()
+    _chased = False
+    _mode = None
+    _published = False
+    _last_enemy_round = -99
+    _last_enemy_pos = None
+    _zone_target = None
+    _join_round = 0
+    _arrive_round = None
+
+
+def _partner(me):
+    """Cassi and Issac share their fate: the other one of the pair, if it is in the squad."""
+    other = {CT.CASSI: CT.ISSAC, CT.ISSAC: CT.CASSI}.get(me.champion_name())
+    return other if other in SQUAD else None
+
+
+# -------------------------------------------------------------- leaving / joining
+
+def leave_team(me, st):
+    """Go AWAY from the camp team. False when the champion cannot leave (nobody can take its capture)."""
+    global _away_round
+    if st.on_capture_duty() and not st.hand_over_capture():
+        return False
+    set_away(True)
+    _set_flag(ARRIVED_BYTE, False)
+    st.arrived = False
+    helper.cancel_saving()
+    _away_round = cambc.round_number()
+    log("LEAVE team at", me.position(), "health", me.health())
+    return True
+
+
+def publish_zone(enemies):
+    global _published
+    set_zone(_centroid(enemies))
+    _published = True
+
+
+def unpublish_zone():
+    global _published
+    if _published:
+        clear_zone()
+        _published = False
+
+
+def rejoin(me, st):
+    """Back to the camp team: "I'm back, wait for me"."""
+    global _mode, _zone_target, _arrive_round, _chased
+    set_away(False)
+    if _chased:
+        # We followed the enemy: re-plan the camp from where the chase ended (never near the
+        # enemy spawn). Forced when the chase took us far from the current target.
+        target = camp_position(cambc.shared_memory[TARGET_ID_BYTE]) if cambc.shared_memory[TARGET_ID_BYTE] != NONE else None
+        far = target is not None and target.chebyshev_distance(me.position()) > REPLAN_FAR_DIST
+        st.request_replan(me.position(), force=far)
+    _chased = False
+    _mode = None
+    _zone_target = None
+    _arrive_round = None
+    unpublish_zone()
+    log("REJOIN at", me.position(), "health", me.health())
+
+
+def visible_away_allies(me):
+    """Allies in vision that are AWAY: the ones that "informed" us about the hunt."""
+    name = me.champion_name()
+    out = []
+    for ch in cambc.champions(Team.ALLY):
+        try:
+            if ch.champion_name() != name and is_away_name(ch.champion_name()):
+                out.append(ch)
+        except Exception:               # left vision while being read
+            continue
+    return out
+
+
+def maybe_join(me, st):
+    """No enemy in sight and not away: join an AWAY ally's hunt. True if joined."""
+    global _mode, _zone_target, _join_round, _arrive_round, _away_round
+    zone = get_zone()
+    if zone == 0:
+        return False
+    partner = _partner(me)
+    partner_away = partner is not None and is_away_name(partner)
+    if not partner_away and not visible_away_allies(me):
+        return False
+    if st.on_capture_duty():
+        return False
+    if me.health() < JOIN_MIN_HEALTH * me.max_health() or me.gem_count() > JOIN_MAX_GEMS:
+        return False
+    centre = zone_decode(zone)
+    if centre.chebyshev_distance(me.position()) > JOIN_MAX_DIST or near_enemy_base(centre):
+        return False
+
+    set_away(True)
+    _set_flag(ARRIVED_BYTE, False)
+    st.arrived = False
+    helper.cancel_saving()
+    _mode = "join"
+    _zone_target = centre
+    _join_round = _away_round = cambc.round_number()
+    _arrive_round = None
+    log("JOIN hunt at zone", centre, "from", me.position())
+    return True
+
+
+def _walk_near(me, centre, radius, fallback_radius):
+    """One step towards the tiles around `centre` (which may be a wall)."""
+    blocked = _blocked()
+    goals = tiles_around(centre, radius) & ~blocked
+    if goals.is_empty():
+        goals = tiles_around(centre, fallback_radius) & ~blocked
+    if not goals.is_empty():
+        step_towards(me, blocked, goals)
+
+
+def away_turn(me, st):
+    """No enemy in sight and this champion is away. True = turn spent."""
+    global _mode, _zone_target, _arrive_round, _chased
+    rnd = cambc.round_number()
+
+    if _mode in ("fight", "join"):
+        partner = _partner(me)
+        if (partner is not None and not is_away_name(partner) and not _is_dead(partner)
+                and rnd - _away_round >= PARTNER_GRACE
+                and me.health() >= REJOIN_HEALTH * me.max_health()):   # a wounded one retreats instead
+            rejoin(me, st)                  # Cassi and Issac leave and come back together
+            return False
+
+    if _mode == "fight":
+        if me.health() < REJOIN_HEALTH * me.max_health():
+            unpublish_zone()
+            _mode = "retreat"
+        elif (_last_enemy_pos is not None and rnd - _last_enemy_round <= FIGHT_CHASE_TURNS
+              and not near_enemy_base(_last_enemy_pos)):     # never chase into the enemy spawn
+            _chased = True
+            _walk_near(me, _last_enemy_pos, me.attack_range(), 1)
+            return True
+        else:
+            rejoin(me, st)
+            return False
+
+    if _mode == "join":
+        zone = get_zone()
+        if zone != 0:
+            _zone_target = zone_decode(zone)        # the fight moved
+        if _zone_target is None or rnd - _join_round > JOIN_TIMEOUT:
+            rejoin(me, st)
+            return False
+        if _zone_target.chebyshev_distance(me.position()) <= 3:
+            if _arrive_round is None:
+                _arrive_round = rnd
+            if rnd - max(_arrive_round, _last_enemy_round) >= JOIN_QUIET_TURNS:
+                rejoin(me, st)
+                return False
+            return True
+        _walk_near(me, _zone_target, 3, 6)
+        return True
+
+    if _mode == "retreat":
+        if _at_spawn(me):
+            if me.health() >= me.max_health():
+                rejoin(me, st)
+            return False
+        return retreat_no_enemies(me, st)
+
+    # _mode is None: camp_fight set AWAY (recall / camp retreat). Its own logic keeps running.
+    if _at_spawn(me) and me.health() >= me.max_health():
+        rejoin(me, st)
+    return False
 
 
 # ----------------------------------------------------------------------- entry
 
 def hunt_turn(me, st):
-    """Fight or flee when enemy champions are around. True = turn spent."""
-    global _last_fight_round
+    """Fight, flee, join a hunt or come back. True = turn spent (skip the rest of the turn)."""
+    global _mode, _last_fight_round, _last_enemy_round, _last_enemy_pos, _arrive_round, _away_round
+    rnd = cambc.round_number()
+
+    # A. housekeeping
+    if _mode is not None and not is_away():          # bit cleared by report_dead: forget everything
+        _reset_local_state()
+    if away_mask() == 0 and get_zone() != 0:         # nobody away: no reason to advertise a hunt
+        clear_zone()
+    if me.is_submitting_gems():                      # never interrupt a tribute
+        return False
+
     enemies = visible_enemies(me)
-    if not enemies:
-        return False
+    if enemies:
+        _last_enemy_round = rnd
+        _last_enemy_pos = _centroid(enemies)
+        _arrive_round = None
 
-    # The capturer only reacts to enemies that are really on top of it.
-    if st.on_capture_duty() and min(u.pos.chebyshev_distance(me.position()) for u in enemies) > 3:
-        return False
+    # B. enemies in sight
+    if enemies:
+        pos = me.position()
+        # The capturer only reacts to enemies that are really on top of it.
+        if st.on_capture_duty() and min(u.pos.chebyshev_distance(pos) for u in enemies) > 3:
+            return False
 
-    allies = nearby_allies(me)
-    fight, ratio, required = assess(me, enemies, allies)
-    _set_flag(ARRIVED_BYTE, False)                  # squad plan is paused while we deal with enemies
+        # Enemies seen while heading for a camp: re-plan if the camp / the sighting is near their base.
+        st.request_replan(_last_enemy_pos)
 
-    if fight:
-        _last_fight_round = cambc.round_number()
-        helper.cancel_saving()
-        log("FIGHT ratio %.2f >= %.2f vs %d enemies" % (ratio, required, len(enemies)))
-        fight_turn(me, enemies)
+        fight, ratio, required = assess(me, enemies, nearby_allies(me))
+        if not is_away() and not leave_team(me, st):
+            # Nobody can take over the capture: deal with them in place, without leaving.
+            _set_flag(ARRIVED_BYTE, False)
+            helper.cancel_saving()
+            fight_turn(me, enemies)
+            return True
+
+        if _mode is None:                            # AWAY was set by camp_fight: hunt takes over
+            _away_round = rnd
+        if fight:
+            _mode = "fight"
+            _last_fight_round = rnd
+            helper.cancel_saving()
+            publish_zone(enemies)
+            log("FIGHT ratio %.2f >= %.2f vs %d enemies" % (ratio, required, len(enemies)))
+            fight_turn(me, enemies)
+            return True
+
+        # Judged lost: retreat even if it may be unnecessary (agreed policy).
+        log("RETREAT ratio %.2f < %.2f" % (ratio, required))
+        unpublish_zone()
+        _mode = "retreat"
+        if retreat_turn(me, enemies, st):
+            return True
+        fight_turn(me, enemies)                      # cornered: sell our life dearly
         return True
 
-    log("RETREAT ratio %.2f < %.2f" % (ratio, required))
-    if retreat_turn(me, enemies, st):
-        return True
-    fight_turn(me, enemies)                         # cornered: sell our life dearly
-    return True
+    # C. no enemy in sight
+    if is_away():
+        return away_turn(me, st)
+    return maybe_join(me, st) and away_turn(me, st)  # joined this turn: take the first step now

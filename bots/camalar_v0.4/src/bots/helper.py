@@ -4,6 +4,7 @@ import cambc
 
 from bots.common import (  # noqa: F401  (log / ECHO_STDERR are re-exported: draft.py imports log from here)
     SQUAD, ARRIVED_BYTE, ECHO_STDERR, log, _is_dead, _set_flag, safe_move,
+    is_away_name,
 )
 from drafting import lookup_codec
 import bots.builds as builds
@@ -77,24 +78,26 @@ def _health_of(name, health, focus) -> float:
     return health + HEALTH_MULTIPLIERS.get(name, 0.0) * focus / 8
 
 
-def damage_and_health(only=None):
+def damage_and_health(only=None, include_away=False):
     """Total (damage, health) of the allied squad, including this champion.
 
     Uses live stats for allies in vision (and refreshes their snapshot), and
     the last saved snapshot for allies we can no longer see. Allies we have
-    never seen count as zero. Dead squad members are ignored.
+    never seen count as zero. Dead squad members are ignored, and so are away
+    ones (hunting / retreating) unless include_away is set.
 
     only: optional iterable of ChampionType; when given, only those champions
     are counted (e.g. the ones ready to fight).
     """
     observe_allies()
 
-    names = set(only) if only is not None else {n for n in SQUAD if not _is_dead(n)}
+    names = (set(only) if only is not None
+             else {n for n in SQUAD if not _is_dead(n) and (include_away or not is_away_name(n))})
 
     t_dmg = 0.0
     t_hth = 0.0
     for name in names:
-        if _is_dead(name):
+        if _is_dead(name) or (not include_away and is_away_name(name)):
             continue
         seen = _last_seen.get(name)
         if seen is None:
@@ -122,7 +125,7 @@ def enemy_danger():
     Never below DANGER_FLOOR, so that carrying plenty of gems close to an altar
     is still worth tributing when no enemy is around.
     """
-    damage, health = damage_and_health()
+    damage, health = damage_and_health(include_away=True)
     enemy_damage = 0.0
     enemy_health = 0.0
     for ch in cambc.champions(Team.ENEMY):
