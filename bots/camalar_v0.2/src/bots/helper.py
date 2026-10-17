@@ -1,4 +1,4 @@
-from cambc import Champion
+from cambc import game_map
 import math
 import sys
 import cambc
@@ -108,6 +108,21 @@ def damage_and_health(only=None):
         t_hth += _health_of(name, health, focus)
 
     return t_dmg, t_hth
+
+
+def respawn_round(target):
+    """Round at which the camp group at `target` is alive again if cleared now."""
+    try:
+        timer = game_map.camp(target).camp_group().max_respawn_timer()
+    except Exception:
+        timer = cambc.constants.RESPAWN_TIME
+    return cambc.round_number() + timer + 6 # 6 rounds to loot the camp
+
+
+def unavailable(cleared):
+    """Labels in `cleared` ({label: round alive again}) that have not respawned yet."""
+    now = cambc.round_number()
+    return {label for label, ready in cleared.items() if ready > now}
 
 
 def pick_next_target(tables, node, excluded):

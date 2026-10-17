@@ -9,6 +9,7 @@ Team = cambc.Team
 # Champions that take part in the fight (edit to match the draft).
 SQUAD = [CT.RYTH, CT.TAVI, CT.VENDETTA]
 FULL_MASK = (1 << len(SQUAD)) - 1
+START_FIGHT_THRESHOLD = 0.25  # damage / camp_health - camp_damage / health >= this to start fight
 
 # Shared memory layout (8 bytes available):
 ARRIVED_BYTE = 0       # bitmask of squad members in position next to the camp
@@ -96,7 +97,7 @@ def squad_ready(target):
     names = [name for i, name in enumerate(SQUAD) if ready & (1 << i)]
     damage, health = helper.damage_and_health(names)
     value = damage / stats["health"] - stats["damage"] / max(health, 1)
-    if value < 0:
+    if value < START_FIGHT_THRESHOLD:
         return False
     _engaged.add(key)
     return True

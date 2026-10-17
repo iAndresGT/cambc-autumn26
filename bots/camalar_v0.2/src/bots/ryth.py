@@ -15,7 +15,7 @@ CHAMPION_DAMAGE = 68.8
 CHAMPION_HEALTH = 1200
 
 current_node = "S"
-cleared_nodes = set()
+cleared_nodes = {}  # label -> round when that camp is alive again
 
 log = helper.log
 
@@ -37,7 +37,7 @@ def compute_targets(use_precomputed=False):
     if tables:
         if use_precomputed and current_node in precomputed:
             picked = precomputed.pop(current_node)
-            if picked is not None and picked[0] not in cleared_nodes:
+            if picked is not None and picked[0] not in helper.unavailable(cleared_nodes):
                 label, (x, y) = picked
                 log("Target (precomputed)", label, (x, y), "from", current_node)
                 return [cambc.Vec2(x, y)]
@@ -45,7 +45,7 @@ def compute_targets(use_precomputed=False):
             precomputed.clear()
             _precomputed_for.clear()
 
-        picked = helper.pick_next_target(tables, current_node, cleared_nodes)
+        picked = helper.pick_next_target(tables, current_node, helper.unavailable(cleared_nodes))
         if picked is not None:
             label, (x, y) = picked
             log("Target", label, (x, y), "from", current_node)
@@ -72,7 +72,7 @@ def precompute_next(target):
         return
     for label in tables.camp_labels():
         if tables.camp(label)["coords"] == key:
-            precomputed[label] = helper.pick_next_target(tables, label, cleared_nodes | {label})
+            precomputed[label] = helper.pick_next_target(tables, label, helper.unavailable(cleared_nodes) | {label})
             return
 
 def mark_cleared(target):
@@ -84,7 +84,7 @@ def mark_cleared(target):
     for label in tables.camp_labels():
         if tables.camp(label)["coords"] == (target.x, target.y):
             current_node = label
-            cleared_nodes.add(label)
+            cleared_nodes[label] = helper.respawn_round(target)
             return True
     return False
 
