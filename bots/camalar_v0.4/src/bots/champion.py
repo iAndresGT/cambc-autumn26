@@ -1,4 +1,4 @@
-"""Generic squad champion: what it buys (BUILD) and whether it buys in the field.
+"""Generic squad champion: purchases builds incrementally and coordinates recalls.
 
 Every champion class subclasses ChampionBot; a champion with special behaviour
 overrides play_turn() or move_towards() in its own file.
@@ -8,7 +8,9 @@ from cambc import game_map
 from bots.camp_fight import (
     SquadState, report_dead, focused_camp, blocked_tiles, approach_goals, step_towards,
 )
-from bots.common import MILESTONES_BYTE, SQUAD, BUILD, init_squad
+from bots.common import SQUAD, init_squad
+import bots.builds as builds
+from bots.builds import BUILDS
 import bots.helper as helper
 
 Team = cambc.Team
@@ -32,7 +34,7 @@ class ChampionBot:
         # The squad is NOT computed here: the bot is built during the draft,
         # before the final picks exist. play_turn() calls init_squad().
         self.squad = SquadState()
-        self.bought_emblem = False
+        self.was_submitting = False
 
     def move_towards(self, target):
         return move_towards(target)
@@ -41,38 +43,64 @@ class ChampionBot:
         init_squad()
         me = cambc.me()
         name = me.champion_name()
-        if name not in SQUAD or name not in BUILD:
+        if name not in SQUAD or name not in BUILDS:
             return                              # a champion outside the roster idles
         report_dead(not me.is_alive())
         helper.observe_allies()
         st = self.squad
         st.begin_turn(me)
-        if not me.is_alive() or me.is_recalling():
+
+        cfg = BUILDS[name]
+        is_alive = me.is_alive()
+        at_home = is_alive and game_map.spawn_region(Team.ALLY).is_set(me.position())
+
+        # ------------------------------------------------------------- Purchases
+        # Tavi buys anywhere; others buy at spawn or while dead.
+        # Buys shards granularly (costing 30g each) towards the current target emblem.
+        can_shop = cfg["field"] or at_home or not is_alive
+        if can_shop:
+            while me.gold_count() >= 30:
+                target = builds.get_next_purchase(me)
+                if target is None:
+                    break
+                shard, needed = target
+                affordable = me.gold_count() // 30
+                to_buy = min(needed, affordable)
+                if to_buy <= 0 or not me.can_buy(shard, to_buy):
+                    break
+                try:
+                    me.buy(shard, to_buy)
+                    helper.log(f"bought {to_buy}x shard {shard}")
+                except Exception as error:
+                    helper.log("buy failed", shard, to_buy, error)
+                    break
+
+        if not is_alive or me.is_recalling():
             return
 
-        cfg = BUILD[name]
-        bit = 1 << SQUAD.index(name)
-        at_home = game_map.spawn_region(Team.ALLY).is_set(me.position())
-
-        # Buy the shards once. Field buyers (Tavi) mark their own milestone here;
-        # the others get it from on_capture_complete().
-        if not self.bought_emblem and me.gold_count() >= 150 and (cfg["field"] or at_home):
-            if st.try_buy(me, cfg["item"], 5):
-                self.bought_emblem = True
-                if cfg["field"]:
-                    cambc.shared_memory[MILESTONES_BYTE] |= bit
+        # Track tribute completion
+        submitting_now = me.is_submitting_gems()
+        just_tributed = self.was_submitting and not submitting_now and me.gem_count() == 0
+        self.was_submitting = submitting_now
 
         # Carrying enough gems for the danger around: walk to an altar and tribute
         if st.save_gems(me):
             return
 
-        # Milestone recall: go home once to buy. Never while holding the capturer
-        # role (the capture would be lost).
-        if not cfg["field"]:
-            done = bool(cambc.shared_memory[MILESTONES_BYTE] & bit)
-            if (done and not self.bought_emblem and not at_home and not st.is_capturer()
-                    and cambc.round_number() >= st.buy_retry_round):
-                st.start_recall(me)
-                return
+        # ------------------------------------------------------- Recall policies
+        # Tavi never needs to recall to buy. Others recall when safe:
+        # 1. Post-tribute recall (soft cap: >= 150g right after banking gems)
+        # 2. Hard-cap recall (>= 300g without buying, to avoid hoarding unspent gold)
+        if not cfg["field"] and not at_home and not st.is_capturer():
+            gold = me.gold_count()
+            should_recall = False
+            if just_tributed and gold >= 150:
+                should_recall = True
+            elif gold >= 300:
+                should_recall = True
+
+            if should_recall and not st.is_in_danger(me):
+                if st.start_recall(me):
+                    return
 
         st.squad_turn(me, self.move_towards)

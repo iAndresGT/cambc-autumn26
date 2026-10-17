@@ -7,6 +7,8 @@ import sys
 
 import cambc
 
+from bots.builds import BUILDS
+
 CT = cambc.ChampionType
 Team = cambc.Team
 
@@ -27,15 +29,7 @@ CAPTURE_PRIORITY = [CT.VENDETTA, CT.ISSAC, CT.TAVI, CT.RYTH, CT.STELLAR, CT.CASS
 SQUAD = []       # filled in place, NEVER rebound (other modules import this list object)
 MAX_BODIES = 8   # one bit per champion in a shared-memory byte
 
-# item: 5 shards bought once. field=True: buys away from spawn (Tavi only).
-BUILD = {
-    CT.RYTH:     dict(item=cambc.ItemType.POWER_SHARD_OF_HEALTH,   field=False),
-    CT.TAVI:     dict(item=cambc.ItemType.POWER_SHARD_OF_STRENGTH, field=True),
-    CT.VENDETTA: dict(item=cambc.ItemType.POWER_SHARD_OF_STRENGTH, field=False),
-    CT.STELLAR:  dict(item=cambc.ItemType.POWER_SHARD_OF_FOCUS,    field=False),
-    CT.CASSI:    dict(item=cambc.ItemType.POWER_SHARD_OF_FOCUS,    field=False),
-    CT.ISSAC:    dict(item=cambc.ItemType.POWER_SHARD_OF_STRENGTH, field=False),
-}
+BUILD = BUILDS
 
 # Shared memory layout (8 bytes available, one bit per squad member in the flag bytes):
 ARRIVED_BYTE = 0     # bitmask: squad members standing on a valid attack tile of TARGET_ID (recomputed every turn)

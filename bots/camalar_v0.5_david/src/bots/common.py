@@ -7,6 +7,8 @@ import sys
 
 import cambc
 
+from bots.builds import BUILDS
+
 CT = cambc.ChampionType
 Team = cambc.Team
 
@@ -27,7 +29,6 @@ CAPTURE_PRIORITY = [CT.VENDETTA, CT.ISSAC, CT.TAVI, CT.RYTH, CT.STELLAR, CT.CASS
 SQUAD = []       # filled in place, NEVER rebound (other modules import this list object)
 MAX_BODIES = 8   # one bit per champion in a shared-memory byte
 
-from bots.builds import BUILDS
 BUILD = BUILDS
 
 # Shared memory layout (8 bytes available, one bit per squad member in the flag bytes):

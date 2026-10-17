@@ -6,6 +6,7 @@ from bots.common import (  # noqa: F401  (log / ECHO_STDERR are re-exported: dra
     SQUAD, ARRIVED_BYTE, ECHO_STDERR, log, _is_dead, _set_flag, safe_move,
 )
 from drafting import lookup_codec
+import bots.builds as builds
 
 Team = cambc.Team
 CT = cambc.ChampionType
@@ -34,10 +35,13 @@ HEALTH_MULTIPLIERS = {
     CT.TAVI: 0.3,
 }
 
+
+
 # Last stats seen for each allied champion type: (strength, focus, health).
 # A champion that walks out of vision (e.g. to collect loot) cannot be read any
 # more, so we remember what we saw while it was still next to us.
 _last_seen = {}
+_last_seen_emblems = {}
 
 
 def observe_allies():
@@ -49,13 +53,20 @@ def observe_allies():
     me = cambc.me()
     try:
         _last_seen[me.champion_name()] = (me.strength(), me.focus(), me.max_health())
+        _last_seen_emblems[me.champion_name()] = builds.count_completed_emblems(me.item_count())
     except Exception:
         pass
     for ch in cambc.champions(Team.ALLY):
         try:
             _last_seen[ch.champion_name()] = (ch.strength(), ch.focus(), ch.max_health())
+            _last_seen_emblems[ch.champion_name()] = builds.count_completed_emblems(ch.item_count())
         except Exception:  # listed but not readable (not in vision): keep the previous snapshot
             pass
+
+
+def get_ally_emblems(name) -> int:
+    """Return the last seen count of completed emblems for an ally."""
+    return _last_seen_emblems.get(name, 0)
 
 
 def _strength_of(name, strength, focus) -> float:
@@ -99,7 +110,7 @@ def damage_and_health(only=None):
 
 GEM_THRESHOLD = 30          # carried gems that are "safe": only the excess counts
 DANGER_FLOOR = 0.05         # danger used when the enemies in vision are not stronger
-SAVE_SCORE_THRESHOLD = 0.05  # go and tribute when altar score >= this
+SAVE_SCORE_THRESHOLD = 0.1  # go and tribute when altar score >= this
 FORCE_ALTAR_DISTANCE = 5    # retreating: tribute first if the altar is at most this far (a recall takes 5 turns)
 
 _saving = False             # committed to walk to an altar and tribute

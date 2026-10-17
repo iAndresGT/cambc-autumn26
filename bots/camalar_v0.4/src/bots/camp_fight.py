@@ -33,7 +33,8 @@ START_FIGHT_THRESHOLD = 0.0  # damage / camp_health - camp_damage / health >= th
 RETREAT_FRACTION = 0.3        # retreat when health < this * max_health and a camp is awake
 # Cassi and Issac die together: retreat earlier so one cannot be killed while the other looks healthy.
 RETREAT_FRACTIONS = {CT.CASSI: 0.5, CT.ISSAC: 0.5}
-FUEL_RESERVE = 1_200_000      # attack_goals() stops spending fuel below this (rest is kept for the turn)
+FUEL_RESERVE = 2_000_000      # attack_goals() stops spending fuel below this (rest is kept for the turn)
+CAPTURE_STALE = 20            # a pending capture older than this yields to the loot of a newer kill
 CAPTURE_TIMEOUT = 60          # rounds a (camp, capturer) pair may stay pending before it is dropped
 RESPAWN_GRACE = 2             # rounds in "Respawning" without a reward before the capture is dropped
 IDLE_RECALL_TURNS = 4         # turns without a target (and nothing to capture) before recalling home
@@ -141,7 +142,11 @@ def live_camps(target):
     # Visible, alive monsters of the camp group that spawns at `target`.
     spawn_tiles = game_map.camp(target).camp_group().spawn_tiles()
     alive = []
-    for camp in cambc.vision.camps():
+    try:
+        visible = cambc.vision.camps()
+    except Exception:   # the engine can fail to resolve a camp that just died / left vision
+        visible = []
+    for camp in visible:
         try:
             if spawn_tiles.is_set(camp.spawn_position()) and camp.health() > 0:
                 camp.position()  # must still be readable: a camp killed or hidden
@@ -153,12 +158,27 @@ def live_camps(target):
     return alive
 
 
+def _danger_key(camp):
+    """Sort key: most dangerous first (strength x max health), harmless clusters last.
+
+    max_health (not the current one) keeps the order stable while the camp is being
+    hit, so the whole squad does not swap targets mid-fight. Ties: the weakest first
+    (it dies soonest), then position, so every champion picks the same one.
+    """
+    pos = camp.position()
+    return (-camp.strength() * camp.max_health(), -camp.strength(), camp.health(), pos.x, pos.y)
+
+
+def by_danger(camps):
+    """`camps` ordered by danger (see _danger_key)."""
+    return sorted(camps, key=_danger_key)
+
+
 def focused_camp(target):
     camps = live_camps(target)
     if not camps:
         return None
-    camps.sort(key=lambda c: (c.health(), c.position().x, c.position().y))
-    return camps[0]
+    return by_danger(camps)[0]
 
 
 def is_cleared(target, trust_latch=False):
@@ -324,25 +344,30 @@ def designated_capturer(target, allowed):
                 return pick(member)
         return NONE
 
-    milestones = cambc.shared_memory[MILESTONES_BYTE]
+    # 2. Camps with gold: prioritize champions with the fewest completed emblems
+    valid_members = [m for m in order if pick(m) != NONE]
+    if not valid_members:
+        return NONE
 
-    # Phase 1: whoever lacks the milestone
-    for member in order:
-        if not milestones & (1 << SQUAD.index(member)) and pick(member) != NONE:
-            return pick(member)
+    emblem_counts = {m: helper.get_ally_emblems(m) for m in valid_members}
+    min_count = min(emblem_counts.values())
+    min_candidates = [m for m in valid_members if emblem_counts[m] == min_count]
 
-    # Phase 2: round-robin
-    start = cambc.shared_memory[PLAN_SEQ_BYTE] % len(order)
-    for k in range(len(order)):
-        candidate = pick(order[(start + k) % len(order)])
-        if candidate != NONE:
-            return candidate
-    return NONE
+    # Round-robin among tied candidates based on plan sequence
+    start = cambc.shared_memory[PLAN_SEQ_BYTE] % len(min_candidates)
+    elected = min_candidates[start]
+    return pick(elected)
 
 
-def elect_capturer(target, exclude=0):
-    """Capturer for `target`: prefer synced champions, never dead or `exclude`d ones."""
+def elect_capturer(target, exclude=0, only=None):
+    """Capturer for `target`: prefer synced champions, never dead or `exclude`d ones.
+
+    only: optional mask; when given, the capturer is chosen among those squad
+    members alone (the ones that were attacking when the camp died).
+    """
     alive = _alive_mask() & ~exclude
+    if only is not None:
+        alive &= only
     allowed = alive & _synced_mask()
     return designated_capturer(target, allowed or alive)
 
@@ -364,6 +389,14 @@ def on_capture_complete(me, target, gold=None, milestones=None):
     if not milestones & bit:
         if gold >= MILESTONE_GOLD:
             cambc.shared_memory[MILESTONES_BYTE] |= bit
+
+
+def _reward_available(target):
+    """True while the group at `target` is dead and its reward has not been claimed yet."""
+    try:
+        return isinstance(game_map.camp(target).camp_group().state(), game_map.CampGroupRewardAvailable)
+    except Exception:
+        return True   # unknown: better to try than to leave the loot
 
 
 def clear_capture(capture_id):
@@ -534,7 +567,7 @@ def _fight(me, target):
     camps = live_camps(target)
     if not camps:
         return
-    camps.sort(key=lambda c: (c.health(), c.position().x, c.position().y))
+    camps = by_danger(camps)
     focus = camps[0]
 
     # In-combat step: if focus is not in attack range, step closer if possible
@@ -834,10 +867,20 @@ class SquadState:
         """First bot to see the camp dead: queue the capture and free TARGET_ID for the leader."""
         mem = cambc.shared_memory
         if mem[TARGET_ID_BYTE] == tid:
-            key = (target.x, target.y)
-            # Only a camp we actually fought is worth capturing (not one the enemy cleared).
-            if mem[CAPTURE_ID_BYTE] == NONE and key in _saw_alive:
-                capturer = elect_capturer(target)
+            # A capture that never completes (an enemy standing on the spawn tiles
+            # contests it forever) must not block the loot of the camp just cleared.
+            pending = mem[CAPTURE_ID_BYTE]
+            if pending != NONE and cambc.round_number() - self.capture_since > CAPTURE_STALE:
+                log("stale capture dropped", camp_label(pending), "capturer", mem[CAPTURER_BYTE])
+                clear_capture(pending)
+            # Capture whenever the reward is lying there. Which champion saw the monsters
+            # alive is irrelevant (the one declaring the kill may have arrived late).
+            if mem[CAPTURE_ID_BYTE] == NONE and _reward_available(target):
+                # The last champion to act decides, among the ones that were in
+                # position attacking (ARRIVED is still the fight's state: TARGET_ID
+                # is only cleared below). This bot is one of them.
+                attackers = (mem[ARRIVED_BYTE] | (1 << my_index())) & full_mask()
+                capturer = elect_capturer(target, only=attackers)
                 if capturer != NONE:
                     mem[CAPTURE_ID_BYTE] = tid
                     mem[CAPTURER_BYTE] = capturer
@@ -882,6 +925,7 @@ class SquadState:
             return
 
         self.track_capture(me)
+        self.break_contest(me, group)
         try:
             respawning = isinstance(group.state(), game_map.CampGroupRespawning)
         except Exception:
@@ -898,6 +942,29 @@ class SquadState:
             if cambc.round_number() >= first + RESPAWN_GRACE:
                 log("not our capture", camp_label(cid))   # enemy took it / on its timer: no side effects
                 clear_capture(cid)
+
+    def break_contest(self, me, group):
+        """An enemy champion on the spawn tiles resets the capture timer: hit it while we wait."""
+        if not me.can_attack():
+            return
+        spawn_tiles = group.spawn_tiles()
+        tiles = me.attack_tiles()
+        best = None
+        for enemy in cambc.champions(Team.ENEMY):
+            try:
+                if not enemy.is_alive():
+                    continue
+                pos = enemy.position()
+                if spawn_tiles.is_set(pos) and tiles.is_set(pos):
+                    if best is None or enemy.health() < best.health():
+                        best = enemy
+            except Exception:
+                continue
+        if best is not None:
+            try:
+                me.attack(best)
+            except Exception as error:
+                log("contest attack failed", error)
 
     def hand_over_capture(self):
         """A champion that must leave gives the capturer role to someone else. False if nobody can."""
@@ -1016,3 +1083,20 @@ class SquadState:
     def is_capturer(self):
         """True while this champion holds the capturer role (it must not recall)."""
         return self.on_capture_duty()
+
+    def is_in_danger(self, me):
+        """True if any live camp or enemy champion can currently attack this champion."""
+        pos = me.position()
+        for enemy in cambc.champions(Team.ENEMY):
+            try:
+                if enemy.is_alive() and enemy.attack_tiles().is_set(pos):
+                    return True
+            except Exception:
+                continue
+        for camp in cambc.vision.camps():
+            try:
+                if camp.health() > 0 and camp.position().chebyshev_distance(pos) <= 3:
+                    return True
+            except Exception:
+                continue
+        return False
