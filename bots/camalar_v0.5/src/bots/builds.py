@@ -52,7 +52,8 @@ def shard_to_emblem(shard: int) -> int:
 
 def count_completed_emblems(item_counts: list[int]) -> int:
     """Total count of completed emblems in an item_count() array."""
-    return 5 * sum(item_counts[i] for i in EMBLEM_INDICES) + sum(item_counts[i] for i in SHARD_INDICES)
+    # Slices run in C: the per-index generators cost ~60k fuel per call.
+    return 5 * sum(item_counts[1:42:2]) + sum(item_counts[0:42:2])
 
 
 # =============================================================================

@@ -4,7 +4,8 @@ import cambc
 
 from bots.common import (  # noqa: F401  (log / ECHO_STDERR are re-exported: draft.py imports log from here)
     SQUAD, ARRIVED_BYTE, ECHO_STDERR, log, _is_dead, _set_flag, safe_move,
-    is_away_name,
+    is_away_name, MEM, ally_champions, enemy_champions, walk_blocked, away_mask, DEAD_BYTE,
+    distance_field, fresh_field, free_step,
 )
 from drafting import lookup_codec
 import bots.builds as builds
@@ -45,22 +46,62 @@ _last_seen = {}
 _last_seen_emblems = {}
 
 
+OBSERVE_EVERY = 6      # rounds between two ally scans (stats only change when someone shops)
+ALLY_STALE = 12        # an ally seen this recently is not read again
+
+_seen_round = {}       # champion type -> round its stats were last read
+_next_scan = 0         # no ally scan before this round
+_observed_round = -1   # observe_allies() already ran this round
+_own_dirty = True      # own stats must be read again (start / after shopping)
+
+
+def stats_changed():
+    """This champion shopped: read its own stats again on the next observe_allies()."""
+    global _observed_round, _own_dirty
+    _observed_round = -1
+    _own_dirty = True
+
+
 def observe_allies():
     """Save the details of every ally currently in vision (and ourselves). Call once per turn.
 
     Max health is stored instead of current health, so a wounded ally does not
     lower the estimate of what the squad can take.
+
+    Strength, focus, health and emblems only change when a champion shops, so
+    allies are rescanned every OBSERVE_EVERY rounds (every turn until all of them
+    have been seen once) and each one is read at most every ALLY_STALE rounds.
+    Reading them is expensive: champions() + 6 calls each.
     """
+    global _next_scan, _observed_round, _own_dirty
+    rnd = cambc.round_number()
+    if rnd == _observed_round:
+        return
+    _observed_round = rnd
+    if rnd < _next_scan and not _own_dirty:
+        return                  # nothing is due: own stats only change when shopping
+    _own_dirty = False
     me = cambc.me()
     try:
-        _last_seen[me.champion_name()] = (me.strength(), me.focus(), me.max_health())
-        _last_seen_emblems[me.champion_name()] = builds.count_completed_emblems(me.item_count())
+        name = me.champion_name()
+        _last_seen[name] = (me.strength(), me.focus(), me.max_health())
+        _last_seen_emblems[name] = builds.count_completed_emblems(me.item_count())
+        _seen_round[name] = rnd
     except Exception:
         pass
-    for ch in cambc.champions(Team.ALLY):
+    if rnd < _next_scan:
+        return
+    unseen = [n for n in SQUAD if n not in _last_seen]
+    if not unseen:
+        _next_scan = rnd + OBSERVE_EVERY
+    for ch in ally_champions():
         try:
-            _last_seen[ch.champion_name()] = (ch.strength(), ch.focus(), ch.max_health())
-            _last_seen_emblems[ch.champion_name()] = builds.count_completed_emblems(ch.item_count())
+            name = ch.champion_name()
+            if name in _seen_round and rnd - _seen_round[name] < ALLY_STALE:
+                continue
+            _last_seen[name] = (ch.strength(), ch.focus(), ch.max_health())
+            _last_seen_emblems[name] = builds.count_completed_emblems(ch.item_count())
+            _seen_round[name] = rnd
         except Exception:  # listed but not readable (not in vision): keep the previous snapshot
             pass
 
@@ -91,13 +132,15 @@ def damage_and_health(only=None, include_away=False):
     """
     observe_allies()
 
-    names = (set(only) if only is not None
-             else {n for n in SQUAD if not _is_dead(n) and (include_away or not is_away_name(n))})
+    absent = MEM[DEAD_BYTE] & ((1 << len(SQUAD)) - 1)
+    if not include_away:
+        absent |= away_mask()
+    wanted = None if only is None else set(only)
 
     t_dmg = 0.0
     t_hth = 0.0
-    for name in names:
-        if _is_dead(name) or (not include_away and is_away_name(name)):
+    for i, name in enumerate(SQUAD):
+        if absent & (1 << i) or (wanted is not None and name not in wanted):
             continue
         seen = _last_seen.get(name)
         if seen is None:
@@ -117,6 +160,7 @@ SAVE_SCORE_THRESHOLD = 0.1  # go and tribute when altar score >= this
 FORCE_ALTAR_DISTANCE = 5    # retreating: tribute first if the altar is at most this far (a recall takes 5 turns)
 
 _saving = False             # committed to walk to an altar and tribute
+_altar_zone = None          # tiles touching an altar (static)
 
 
 def enemy_danger():
@@ -128,7 +172,7 @@ def enemy_danger():
     damage, health = damage_and_health(include_away=True)
     enemy_damage = 0.0
     enemy_health = 0.0
-    for ch in cambc.champions(Team.ENEMY):
+    for ch in enemy_champions():
         try:
             if not ch.is_alive():
                 continue
@@ -148,12 +192,7 @@ def _dilate(board):
 
 
 def _walk_blocked():
-    me = cambc.me()
-    blocked = (game_map.walls() | game_map.holes() | game_map.altars()
-               | game_map.spawn_region(Team.ENEMY) | cambc.vision.champion_tiles()
-               | cambc.vision.camp_tiles() | cambc.vision.teleport_tiles())
-    blocked.set(me.position(), False)
-    return blocked
+    return walk_blocked(cambc.me())
 
 
 def is_saving():
@@ -183,7 +222,7 @@ def save_gems(node, force=False):
     Returns True when the champion is busy saving (the caller must skip the rest
     of its turn), False when it should carry on as usual.
     """
-    global _saving
+    global _saving, _altar_zone
 
     me = cambc.me()
     if me.is_submitting_gems():
@@ -202,6 +241,8 @@ def save_gems(node, force=False):
             if nearest is None or nearest[1] > FORCE_ALTAR_DISTANCE:
                 return False
         else:
+            if gems <= GEM_THRESHOLD:
+                return False        # score = (gems - threshold) * positive factors <= 0: never worth it
             scores = tables.altar_scores(node, gems, GEM_THRESHOLD, me.health(),
                                          me.max_health(), enemy_danger())
             if not scores or max(scores.values()) < SAVE_SCORE_THRESHOLD:
@@ -223,13 +264,20 @@ def save_gems(node, force=False):
     if not me.can_move():
         return True
     blocked = _walk_blocked()
-    goals = _dilate(altars) & ~blocked
+    if _altar_zone is None:
+        _altar_zone = _dilate(altars)           # static
+    goals = _altar_zone & ~blocked
     if goals.is_empty():
         _saving = False
         return False
-    field = cambc.DistanceField()
-    field.compute(blocked, goals, cambc.Bitboard())
-    step = field.next_move_from(pos)
+    field, reused = distance_field(pos, blocked, goals, key=("altar",))
+    if reused:
+        step = free_step(field, pos, blocked)
+        if step is None:                    # units in the way: plan again with the current ones
+            field = fresh_field(pos, blocked, goals, ("altar",))
+            step = field.next_move_from(pos)
+    else:
+        step = field.next_move_from(pos)
     if step is None:                         # unreachable: give up, keep fighting
         _saving = False
         return False
@@ -266,10 +314,7 @@ def pick_next_target(tables, node, excluded):
     Returns (label, (x, y)) or None. Used both live and to precompute ahead.
     """
     dmg, hth = damage_and_health()
-    for label in tables.best_camps_from(node, dmg, hth):
-        if label in excluded:
-            continue
-        if tables.distance(node, label) == math.inf:
-            continue
-        return label, tuple(tables.camp(label)["coords"])
-    return None
+    label = tables.best_camp_from(node, dmg, hth, excluded)
+    if label is None:
+        return None
+    return label, tuple(tables.camp(label)["coords"])

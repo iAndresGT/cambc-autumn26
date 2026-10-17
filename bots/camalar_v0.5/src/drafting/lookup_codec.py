@@ -283,6 +283,8 @@ class LookupTables:
         self._index = {n["label"]: i for i, n in enumerate(nodes)}
         self._matrix = None
         self._distances = None
+        self._rows = {}                    # node index -> camp_scores() row (see _build_row)
+        self._camp_info = None
 
     # -- raw access by index -------------------------------------------------
 
@@ -378,14 +380,84 @@ class LookupTables:
         """
         i = self._index[src]
         health = max(health, 1)
-        scores = {}
-        for j, node in enumerate(self.nodes):
-            if node["type"] != "camp" or j == i:
+        row = self._rows.get(i)
+        if row is None:
+            row = self._rows[i] = self._build_row(i)
+        return {label: entry * (damage / camp_health - camp_damage / health)
+                for label, entry, camp_health, camp_damage, _reachable in row}
+
+    def best_camp_from(self, src, damage, health, excluded=()):
+        """First camp label of best_camps_from() that is not excluded and is reachable (None if none).
+
+        Same answer as walking best_camps_from() and skipping excluded / unreachable
+        labels, in a single pass without scoring-and-sorting every camp.
+        """
+        i = self._index[src]
+        health = max(health, 1)
+        row = self._rows.get(i)
+        if row is None:
+            row = self._rows[i] = self._build_row(i)
+        best = None
+        best_neg = True
+        best_key = 0.0
+        for label, entry, camp_health, camp_damage, reachable in row:
+            if not reachable or label in excluded:
                 continue
-            stats = self.camp_stats[node["id"]]
-            scores[node["label"]] = self.entry_at(i, j) * (
-                damage / stats["health"] - stats["damage"] / health)
-        return scores
+            score = entry * (damage / camp_health - camp_damage / health)
+            if score < 0:
+                neg, key = True, score          # negatives: ascending
+            else:
+                neg, key = False, -score        # positives first: descending
+            if best is None or neg < best_neg or (neg == best_neg and key < best_key):
+                best, best_neg, best_key = label, neg, key
+        return best
+
+    def _build_row(self, i):
+        """[(camp label, table1 entry from node i, camp health, camp damage, reachable)] for every camp but i.
+
+        The entries depend only on the node, so each row is built once. The
+        distance decoding of dist_at() / camp_priority() is inlined: this runs
+        in the bot, where every Python operation costs fuel.
+        """
+        if self._camp_info is None:
+            info = []
+            for j, node in enumerate(self.nodes):
+                if node["type"] != "camp":
+                    continue
+                stats = self.camp_stats[node["id"]]
+                if node["gold_only"]:
+                    value = self._gov
+                else:
+                    value = self._vp * (node["gems"] + self._gp * node["gold"])
+                info.append((j, node["label"], value, stats["health"], stats["damage"]))
+            self._camp_info = info
+        tri = self._tri
+        row = []
+        if i >= tri:                                # altar source: generic path
+            for j, label, value, camp_health, camp_damage in self._camp_info:
+                row.append((label, self.entry_at(i, j), camp_health, camp_damage,
+                            self.dist_at(i, j) != math.inf))
+            return row
+        dist = self._dist
+        nibble = self._nibble
+        inf = math.inf
+        for j, label, value, camp_health, camp_damage in self._camp_info:
+            if j == i:
+                continue
+            a, b = (i, j) if i < j else (j, i)
+            pos = a * (tri - 1) - a * (a - 1) // 2 + (b - a - 1)
+            if nibble:
+                byte = dist[pos >> 1]
+                code = byte & 15 if pos & 1 else byte >> 4
+                d = inf if code == NIBBLE_INF else NIBBLE_VALUES[code]
+            else:
+                byte = dist[pos]
+                d = inf if byte == INF_BYTE else byte
+            if d == inf:
+                row.append((label, 0.0, camp_health, camp_damage, False))
+            else:
+                row.append((label, value / max(d, 1), camp_health, camp_damage, True))
+        return row
 
     def altar_scores(self, src, gems, threshold, health, max_health, danger):
         """{altar label: score} for the altar saved for src (S or a camp), node -> altar.
@@ -407,7 +479,10 @@ class LookupTables:
         """Camp labels from src ordered by descending camp_scores()."""
         scores = self.camp_scores(src, damage, health)
         # Ordenar de mayor a menor los positivos y de menor a mayor los negativos
-        return sorted(scores, key=lambda k: (scores[k] < 0, -scores[k] if scores[k] >= 0 else scores[k]))
+        # (keys precomputed, the position keeps the order stable on ties)
+        keyed = [(s < 0, -s if s >= 0 else s, n, k) for n, (k, s) in enumerate(scores.items())]
+        keyed.sort()
+        return [item[3] for item in keyed]
 
     def camp(self, label):
         """Statistics record of a camp node label."""

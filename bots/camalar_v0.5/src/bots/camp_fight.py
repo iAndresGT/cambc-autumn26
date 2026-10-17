@@ -1,4 +1,4 @@
-"""Coordinated camp clearing and capture shared by all champion bots.
+﻿"""Coordinated camp clearing and capture shared by all champion bots.
 
 The squad follows ONE plan kept in the 8 shared bytes (see bots/common.py):
 
@@ -24,7 +24,8 @@ from bots.common import (
     TARGET_ID_BYTE, CAPTURE_ID_BYTE,
     get_capturer, set_capturer, get_plan_seq, bump_plan_seq, is_away, set_away, away_mask,
     REPLAN_REQUEST_BIT, REPLANNED_BIT, near_enemy_base,
-    _set_flag,
+    _set_flag, MEM, touch, vmemo, walk_blocked, dash_blocked, visible_tiles, enemy_champions,
+    distance_field, fresh_field, free_step,
 )
 from drafting import lookup_codec
 
@@ -76,7 +77,7 @@ def report_dead(dead):
 
 def ensure_init():
     """Shared memory starts zeroed: put the "none" markers in until the first plan exists."""
-    mem = cambc.shared_memory
+    mem = MEM
     if get_plan_seq() == 0:  # PLAN_SEQ is never 0 once a target has been published
         for byte in (TARGET_ID_BYTE, CAPTURE_ID_BYTE):
             if mem[byte] != NONE:
@@ -160,23 +161,40 @@ def tiles_around(position, radius):
     return tiles
 
 
+_groups = {}            # (x, y) -> CampGroup (static map data; building one costs ~60k fuel)
+
+
+def camp_group(target):
+    """The camp group that spawns at `target` (cached: it never changes)."""
+    key = (target.x, target.y)
+    group = _groups.get(key)
+    if group is None:
+        group = _groups[key] = game_map.camp(target).camp_group()
+    return group
+
+
 def live_camps(target):
-    # Visible, alive monsters of the camp group that spawns at `target`.
-    spawn_tiles = game_map.camp(target).camp_group().spawn_tiles()
+    """Visible, alive monsters of the camp group that spawns at `target`.
+
+    Memoized until the champion acts (touch): it is read many times per turn. The
+    group's own camp handles are used, so no Camp object has to be rebuilt from the
+    visible tiles. The returned list is shared: do not mutate it.
+    """
+    key = (target.x, target.y)
+    return vmemo(("live", key), lambda: _live_camps(target, key))
+
+
+def _live_camps(target, key):
     alive = []
-    try:
-        visible = cambc.vision.camps()
-    except Exception:   # the engine can fail to resolve a camp that just died / left vision
-        visible = []
-    for camp in visible:
+    for camp in camp_group(target).camps():
         try:
-            if spawn_tiles.is_set(camp.spawn_position()) and camp.health() > 0:
+            if camp.is_visible() and camp.health() > 0:
                 camp.position()  # must still be readable: a camp killed or hidden
                 alive.append(camp)  # this very turn raises "no visible entity"
         except Exception:
             continue
     if alive:
-        _saw_alive.add((target.x, target.y))
+        _saw_alive.add(key)
     return alive
 
 
@@ -197,6 +215,13 @@ def by_danger(camps):
 
 
 def focused_camp(target):
+    if target is None:
+        return None
+    key = (target.x, target.y)
+    return vmemo(("focus", key), lambda: _focused_camp(target))
+
+
+def _focused_camp(target):
     camps = live_camps(target)
     if not camps:
         return None
@@ -212,21 +237,31 @@ def is_cleared(target, trust_latch=False):
     tile, so skip the visibility test.
     """
     key = (target.x, target.y)
-    group = game_map.camp(target).camp_group()
+    result = vmemo(("clr", key, trust_latch), lambda: _is_cleared(target, key, trust_latch))
+    return result
+
+
+_group_static = {}      # camp key -> (spawn tiles, max respawn timer)
+
+
+def _is_cleared(target, key, trust_latch):
+    group = camp_group(target)
     if live_camps(target):
         _cleared_latch.pop(key, None)
         return False
-    if trust_latch or (group.spawn_tiles() & ~cambc.vision.visible_tiles()).is_empty():
-        _cleared_latch.setdefault(key, cambc.round_number())
+    static = _group_static.get(key)
+    if static is None:                  # per camp group, never changes
+        static = _group_static[key] = (group.spawn_tiles(), group.max_respawn_timer())
+    now = cambc.round_number()
+    if trust_latch or (static[0] & ~visible_tiles()).is_empty():
+        _cleared_latch.setdefault(key, now)
     since = _cleared_latch.get(key)
-    return since is not None and cambc.round_number() < since + group.max_respawn_timer() + 10
+    return since is not None and now < since + static[1] + 10
 
 
 def blocked_tiles(target):
     # Terrain + visible units. Live camps also count as blocked.
-    blocked = (game_map.walls() | game_map.holes() | game_map.altars()
-               | game_map.spawn_region(Team.ENEMY) | cambc.vision.champion_tiles()
-               | cambc.vision.camp_tiles() | cambc.vision.teleport_tiles())
+    blocked = walk_blocked()        # fresh Bitboard, own tile already free
     focus = focused_camp(target)
     if focus is not None:
         blocked.set(focus.position(), True)
@@ -285,11 +320,11 @@ def has_arrived(target):
 # -------------------------------------------------------------------- squad plan
 
 def _alive_mask():
-    return full_mask() & ~cambc.shared_memory[DEAD_BYTE] & ~away_mask()
+    return full_mask() & ~MEM[DEAD_BYTE] & ~away_mask()
 
 
 def _synced_mask():
-    return full_mask() & ~cambc.shared_memory[UNSYNC_BYTE]
+    return full_mask() & ~MEM[UNSYNC_BYTE]
 
 
 def leader_index():
@@ -316,8 +351,8 @@ def squad_ready(target):
         return True
 
     full = full_mask()
-    arrived = cambc.shared_memory[ARRIVED_BYTE] & full
-    dead = cambc.shared_memory[DEAD_BYTE] & full
+    arrived = MEM[ARRIVED_BYTE] & full
+    dead = MEM[DEAD_BYTE] & full
     away = away_mask() & full
     absent = dead | away
     alive_count = bin(full & ~absent).count("1")
@@ -361,7 +396,7 @@ def designated_capturer(target, allowed):
     def pick(name):
         return SQUAD.index(name) if allowed & (1 << SQUAD.index(name)) else NONE
 
-    group = game_map.camp(target).camp_group()
+    group = camp_group(target)
     # 1. Pure gem camps: best capturer available
     if group.gold_value() == 0:
         for member in order:
@@ -403,30 +438,30 @@ def on_capture_complete(me, target, gold=None, milestones=None):
     gold / milestones: values at the start of the turn (a purchase made earlier in
     the same turn must not hide that the 150g milestone was just reached).
     """
-    group = game_map.camp(target).camp_group()
+    group = camp_group(target)
     name = me.champion_name()
     if group.gold_value() <= 0 or name not in SQUAD:
         return
     gold = me.gold_count() if gold is None else gold
-    milestones = cambc.shared_memory[MILESTONES_BYTE] if milestones is None else milestones
+    milestones = MEM[MILESTONES_BYTE] if milestones is None else milestones
 
     bit = 1 << SQUAD.index(name)
     if not milestones & bit:
         if gold >= MILESTONE_GOLD:
-            cambc.shared_memory[MILESTONES_BYTE] |= bit
+            MEM[MILESTONES_BYTE] |= bit
 
 
 def _reward_available(target):
     """True while the group at `target` is dead and its reward has not been claimed yet."""
     try:
-        return isinstance(game_map.camp(target).camp_group().state(), game_map.CampGroupRewardAvailable)
+        return isinstance(camp_group(target).state(), game_map.CampGroupRewardAvailable)
     except Exception:
         return True   # unknown: better to try than to leave the loot
 
 
 def clear_capture(capture_id):
     """Forget the pending capture (done, abandoned or timed out)."""
-    cambc.shared_memory[CAPTURE_ID_BYTE] = NONE
+    MEM[CAPTURE_ID_BYTE] = NONE
     set_capturer(NONE)
     target = camp_position(capture_id)
     if target is not None:
@@ -459,10 +494,11 @@ def _attack(me, camps):
     except Exception as error:
         log("attack failed", error)
         return False
+    touch()
     return True
 
 
-def step_towards(me, blocked, goals, allow_dash=True):
+def step_towards(me, blocked, goals, allow_dash=True, key=None):
     """Move one turn's worth towards the nearest of `goals`, dashing when that gets there sooner.
 
     Champions in DASHERS compare walking, a dash and a dash followed by a walk and
@@ -473,15 +509,19 @@ def step_towards(me, blocked, goals, allow_dash=True):
     """
     if not me.can_move():
         return False
-    field = cambc.DistanceField()
-    field.compute(blocked, goals, cambc.Bitboard())
     pos = me.position()
+    field, reused = distance_field(pos, blocked, goals, key)
+    if reused:
+        walk_dir = free_step(field, pos, blocked)
+        if walk_dir is None:            # units in the way: plan again with the current ones
+            field, reused = fresh_field(pos, blocked, goals, key), False
     current_dist = field.get(pos)
     if current_dist >= 65535:
         return False
 
     # 1. Walk only
-    walk_dir = field.next_move_from(pos)
+    if not reused:
+        walk_dir = field.next_move_from(pos)
     best_action = None
     best_score = current_dist
     if walk_dir is not None:
@@ -499,11 +539,7 @@ def step_towards(me, blocked, goals, allow_dash=True):
                 break
 
     if dash_ability is not None:
-        dash_obstacles = (game_map.walls() | game_map.altars()
-                          | game_map.spawn_region(Team.ENEMY)
-                          | cambc.vision.champion_tiles()
-                          | cambc.vision.camp_tiles())
-        dash_obstacles.set(pos, False)
+        dash_obstacles = dash_blocked(pos)
 
         legal_dash_landings = dash_obstacles.reachable_tiles(pos, 2) & ~blocked
         legal_dash_landings.set(pos, False)
@@ -530,9 +566,12 @@ def step_towards(me, blocked, goals, allow_dash=True):
         if best_action[0] == "WALK":
             return safe_move(me, best_action[1])
         if best_action[0] == "DASH_ONLY":
-            return bool(dash_ability.use(best_action[1]))
+            used = bool(dash_ability.use(best_action[1]))
+            touch()
+            return used
         landing, walk_after = best_action[1], best_action[2]
         if dash_ability.use(landing):
+            touch()
             # Vision changed after the dash: skip the walk if the tile is now taken.
             safe_move(me, walk_after)
             return True
@@ -569,6 +608,7 @@ def _cast(me, camps, kind="any"):
                 if me.can_attack():
                     continue
                 if ability.use():
+                    touch()
                     _attack(me, camps)
                     return True
             else:
@@ -576,6 +616,7 @@ def _cast(me, camps, kind="any"):
                 if camp is None:
                     continue
                 if ability.use(camp.position() if ability.can_target_ground() else camp):
+                    touch()
                     return True
         except Exception as error:
             log("cast failed", slot, error)
@@ -613,7 +654,7 @@ def _walk_to(me, goals, target):
     free = goals & ~blocked
     if free.is_empty():
         free = goals
-    step_towards(me, blocked, free)
+    step_towards(me, blocked, free, key=("wk", target.x, target.y))
 
 
 # ------------------------------------------------------------------ per-bot state
@@ -658,7 +699,7 @@ class SquadState:
             _retreating = False
 
         self.gold_start = me.gold_count()
-        self.milestones_start = cambc.shared_memory[MILESTONES_BYTE]
+        self.milestones_start = MEM[MILESTONES_BYTE]
         self.observe_plan()
         self.check_capture_roles()
         self.track_capture(me)
@@ -667,7 +708,7 @@ class SquadState:
 
         # ARRIVED is not an event: recompute it every turn (bug 4).
         arrived = False
-        tid = cambc.shared_memory[TARGET_ID_BYTE]
+        tid = MEM[TARGET_ID_BYTE]
         target = camp_position(tid) if tid != NONE else None
         if (target is not None and not self.on_capture_duty()
                 and not _retreating and not helper.is_saving() and not is_away()):
@@ -678,7 +719,7 @@ class SquadState:
         self.arrived = arrived
         _set_flag(ARRIVED_BYTE, arrived)
         if DEBUG_STATUS and cambc.round_number() % 25 == 0:
-            mem = cambc.shared_memory
+            mem = MEM
             log("status pos", me.position(), "hp", me.health(), "/", me.max_health(), "mem", list(mem),
                 "arrived", arrived, "retreat", _retreating, "synced", self.synced, "node", self.node)
 
@@ -695,6 +736,7 @@ class SquadState:
         self.target_idx = NONE
         _engaged.clear()
         _cleared_latch.clear()
+        touch()
         if dead:
             _retreating = False
         else:
@@ -716,7 +758,7 @@ class SquadState:
 
     def observe_plan(self):
         """React to TARGET_ID / PLAN_SEQ changes written by whoever saw them first."""
-        mem = cambc.shared_memory
+        mem = MEM
         seq, tid = get_plan_seq(), mem[TARGET_ID_BYTE]
         changed = False
         if self.rebase:
@@ -738,6 +780,7 @@ class SquadState:
             target = camp_position(tid)
             if target is not None:           # a fresh fight: forget what we knew about it
                 _cleared_latch.pop((target.x, target.y), None)
+                touch()
                 _saw_alive.discard((target.x, target.y))
         self.target_idx = tid
         if tid != NONE:
@@ -752,7 +795,7 @@ class SquadState:
 
     def check_capture_roles(self):
         """Every bot, every turn: keep CAPTURER alive (bug 2) and drop captures that never end."""
-        mem = cambc.shared_memory
+        mem = MEM
         cid = mem[CAPTURE_ID_BYTE]
         if cid == NONE:
             self.capture_key = None
@@ -778,10 +821,10 @@ class SquadState:
         """Capturer on a spawn tile: remember the bag at arrival and whether a reward came in."""
         if not self.on_capture_duty():
             return
-        target = camp_position(cambc.shared_memory[CAPTURE_ID_BYTE])
+        target = camp_position(MEM[CAPTURE_ID_BYTE])
         if target is None:
             return
-        if not game_map.camp(target).camp_group().spawn_tiles().is_set(me.position()):
+        if not camp_group(target).spawn_tiles().is_set(me.position()):
             return
         key = (target.x, target.y)
         gold, gems = me.gold_count(), me.gem_count()
@@ -790,18 +833,18 @@ class SquadState:
             _capture_gained[key] = True
 
     def on_capture_duty(self):
-        mem = cambc.shared_memory
+        mem = MEM
         return mem[CAPTURE_ID_BYTE] != NONE and get_capturer() == my_index()
 
     # ---------------------------------------------------------------- leader
 
     def leader_pick(self):
         """Leader only: choose the next camp when TARGET_ID is free (or a re-plan was requested) and publish it."""
-        mem = cambc.shared_memory
-        if leader_index() != my_index():
-            return
+        mem = MEM
         replan = mem[TARGET_ID_BYTE] != NONE and bool(mem[ARRIVED_BYTE] & REPLAN_REQUEST_BIT)
         if mem[TARGET_ID_BYTE] != NONE and not replan:
+            return                              # (checked first: electing the leader is the costly part)
+        if leader_index() != my_index():
             return
         if not replan and cambc.round_number() < self.next_pick_round:
             return
@@ -848,7 +891,7 @@ class SquadState:
         Only when the target camp or `sight_pos` (where enemies were seen) is within
         ENEMY_BASE_RADIUS of the enemy spawn, unless `force` (a chase took us away from it).
         """
-        mem = cambc.shared_memory
+        mem = MEM
         tid = mem[TARGET_ID_BYTE]
         if tid == NONE or mem[ARRIVED_BYTE] & REPLAN_REQUEST_BIT:
             return
@@ -864,7 +907,7 @@ class SquadState:
 
     def squad_turn(self, me, move_towards):
         """The camp part of a turn: retreat, capture duty, or walk to and fight TARGET_ID."""
-        mem = cambc.shared_memory
+        mem = MEM
         tid = mem[TARGET_ID_BYTE]
         target = camp_position(tid) if tid != NONE else None
 
@@ -873,7 +916,8 @@ class SquadState:
         if me.health() < me.max_health() and game_map.spawn_region(Team.ALLY).is_set(me.position()):
             return
 
-        if self.maybe_retreat(me, target):
+        retreated = self.maybe_retreat(me, target)
+        if retreated:
             return
         if self.on_capture_duty():
             self.capture_step(me)
@@ -899,19 +943,19 @@ class SquadState:
         self.step_off_capture(me)
         at_home = game_map.spawn_region(Team.ALLY).is_set(me.position())
         if (self.idle_turns >= IDLE_RECALL_TURNS and not at_home
-                and cambc.shared_memory[CAPTURE_ID_BYTE] == NONE):
+                and MEM[CAPTURE_ID_BYTE] == NONE):
             self.start_recall(me)
 
     def step_off_capture(self, me):
         """Only the capturer stays on the spawn tiles (rewards are split among those present)."""
-        mem = cambc.shared_memory
+        mem = MEM
         cid = mem[CAPTURE_ID_BYTE]
         if cid == NONE or get_capturer() == my_index() or not me.can_move():
             return
         target = camp_position(cid)
         if target is None:
             return
-        spawn_tiles = game_map.camp(target).camp_group().spawn_tiles()
+        spawn_tiles = camp_group(target).spawn_tiles()
         if not spawn_tiles.is_set(me.position()):
             return
         step_off = tiles_around(me.position(), 1) & ~spawn_tiles & ~blocked_tiles(target)
@@ -935,7 +979,7 @@ class SquadState:
 
     def declare_kill(self, me, target, tid):
         """First bot to see the camp dead: queue the capture and free TARGET_ID for the leader."""
-        mem = cambc.shared_memory
+        mem = MEM
         if mem[TARGET_ID_BYTE] == tid:
             # A capture that never completes (an enemy standing on the spawn tiles
             # contests it forever) must not block the loot of the camp just cleared.
@@ -969,14 +1013,14 @@ class SquadState:
 
     def capture_step(self, me):
         """Capturer: stand on a spawn tile of CAPTURE_ID until the reward is verified."""
-        mem = cambc.shared_memory
+        mem = MEM
         cid = mem[CAPTURE_ID_BYTE]
         target = camp_position(cid)
         if target is None:
             clear_capture(cid)
             return
         key = (target.x, target.y)
-        group = game_map.camp(target).camp_group()
+        group = camp_group(target)
         on_spawn = group.spawn_tiles().is_set(me.position())
 
         # Monsters back (respawned, or the camp was never really dead): nothing to capture.
@@ -1020,7 +1064,7 @@ class SquadState:
         spawn_tiles = group.spawn_tiles()
         tiles = me.attack_tiles()
         best = None
-        for enemy in cambc.champions(Team.ENEMY):
+        for enemy in enemy_champions():
             try:
                 if not enemy.is_alive():
                     continue
@@ -1038,7 +1082,7 @@ class SquadState:
 
     def hand_over_capture(self):
         """A champion that must leave gives the capturer role to someone else. False if nobody can."""
-        mem = cambc.shared_memory
+        mem = MEM
         target = camp_position(mem[CAPTURE_ID_BYTE])
         if target is None:
             return True
@@ -1084,7 +1128,7 @@ class SquadState:
         if not danger.is_set(pos):
             # Out of reach. Damage cancels a recall, so only start it here.
             if me.gem_count() > 0 and target is not None:
-                label = camp_label(cambc.shared_memory[TARGET_ID_BYTE])
+                label = camp_label(MEM[TARGET_ID_BYTE])
                 if label is not None and helper.save_gems(label, force=True):
                     return True                 # a near altar: tribute before leaving
             self.start_recall(me)
@@ -1092,7 +1136,7 @@ class SquadState:
 
         if me.can_move():
             blocked = blocked_tiles(target)
-            goals = cambc.vision.visible_tiles() & ~danger & ~blocked
+            goals = visible_tiles() & ~danger & ~blocked
             if not goals.is_empty() and step_towards(me, blocked, goals):
                 return True
         return False                            # cornered: fight on
@@ -1112,6 +1156,9 @@ class SquadState:
             if not self.hand_over_capture():
                 helper.cancel_saving()
                 return False
+        if (not helper.is_saving() and me.gem_count() <= helper.GEM_THRESHOLD
+                and not me.is_submitting_gems()):
+            return False                        # nothing worth a tribute: skip the node search
         return helper.save_gems(self.tribute_node(me))
 
     def tribute_node(self, me):
@@ -1158,7 +1205,7 @@ class SquadState:
     def is_in_danger(self, me):
         """True if any live camp or enemy champion can currently attack this champion."""
         pos = me.position()
-        for enemy in cambc.champions(Team.ENEMY):
+        for enemy in enemy_champions():
             try:
                 if enemy.is_alive() and enemy.attack_tiles().is_set(pos):
                     return True

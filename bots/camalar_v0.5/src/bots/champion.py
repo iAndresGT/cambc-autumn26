@@ -8,7 +8,7 @@ from cambc import game_map
 from bots.camp_fight import (
     SquadState, report_dead, focused_camp, blocked_tiles, approach_goals, step_towards,
 )
-from bots.common import SQUAD, init_squad
+from bots.common import SQUAD, init_squad, new_turn, walk_blocked, MEM
 import bots.builds as builds
 from bots.builds import BUILDS
 import bots.helper as helper
@@ -27,7 +27,8 @@ def move_towards(target):
     goals = approach_goals(aim, me, blocked)
     if goals.is_empty():
         return False
-    return step_towards(me, blocked, goals)   # dashes only for champions in DASHERS
+    r = step_towards(me, blocked, goals, key=("mv", aim.x, aim.y))
+    return r   # dashes only for champions in DASHERS
 
 
 class ChampionBot:
@@ -41,6 +42,7 @@ class ChampionBot:
         return move_towards(target)
 
     def play_turn(self):
+        new_turn()
         init_squad()
         me = cambc.me()
         name = me.champion_name()
@@ -71,6 +73,7 @@ class ChampionBot:
                     break
                 try:
                     me.buy(shard, to_buy)
+                    helper.stats_changed()
                     helper.log(f"bought {to_buy}x shard {shard}")
                 except Exception as error:
                     helper.log("buy failed", shard, to_buy, error)

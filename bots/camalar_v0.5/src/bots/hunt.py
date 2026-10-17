@@ -29,6 +29,7 @@ import bots.helper as helper
 from bots.common import (
     ARRIVED_BYTE, TARGET_ID_BYTE, NONE, SQUAD, log, safe_move, _set_flag, _is_dead, near_enemy_base,
     is_away, set_away, away_mask, is_away_name, get_zone, set_zone, clear_zone, zone_decode,
+    MEM, touch, walk_blocked, dash_blocked, enemy_champions, ally_champions, terrain_blocked,
 )
 from bots.camp_fight import step_towards, tiles_around, _excludes_walking, camp_position, REPLAN_FAR_DIST
 
@@ -91,10 +92,19 @@ class _U:
             self.stunned = False
 
 
-def _snap(chs):
+def _snap(chs, near=None, radius=0, skip=None):
+    """_U of every living champion in chs; with near: only those within radius of that tile.
+
+    Building a _U costs ~10 API calls, so the cheap position test runs first.
+    skip: a champion type to leave out.
+    """
     out = []
     for ch in chs:
         try:
+            if near is not None and ch.position().chebyshev_distance(near) > radius:
+                continue
+            if skip is not None and ch.champion_name() == skip:
+                continue
             if ch.is_alive():
                 out.append(_U(ch))
         except Exception:        # left vision while being read
@@ -103,14 +113,12 @@ def _snap(chs):
 
 
 def visible_enemies(me):
-    pos = me.position()
-    return [u for u in _snap(cambc.champions(Team.ENEMY))
-            if u.pos.chebyshev_distance(pos) <= ENGAGE_RADIUS]
+    return _snap(enemy_champions(), me.position(), ENGAGE_RADIUS)
 
 
 def all_visible_enemies():
     """Every enemy champion in vision (a bit farther than ENGAGE_RADIUS)."""
-    return _snap(cambc.champions(Team.ENEMY))
+    return _snap(enemy_champions())
 
 
 def nearby_allies(me):
@@ -118,8 +126,8 @@ def nearby_allies(me):
     pos = me.position()
     mine = _U(me)
     units = {mine.name: mine}
-    for u in _snap(cambc.champions(Team.ALLY)):
-        if u.name not in units and u.pos.chebyshev_distance(pos) <= ALLY_RADIUS:
+    for u in _snap(ally_champions(), pos, ALLY_RADIUS, skip=mine.name):
+        if u.name not in units:
             units[u.name] = u
     return list(units.values())
 
@@ -157,11 +165,7 @@ def should_fight(me=None):
 # ----------------------------------------------------------------------- fight
 
 def _blocked():
-    blocked = (game_map.walls() | game_map.holes() | game_map.altars()
-               | game_map.spawn_region(Team.ENEMY) | cambc.vision.champion_tiles()
-               | cambc.vision.camp_tiles() | cambc.vision.teleport_tiles())
-    blocked.set(cambc.me().position(), False)
-    return blocked
+    return walk_blocked()
 
 
 def _burst(me):
@@ -193,7 +197,9 @@ def pick_focus(me, enemies):
 
 def _use(ab, target):
     try:
-        return bool(ab.use(target.pos if ab.can_target_ground() else target.ch))
+        used = bool(ab.use(target.pos if ab.can_target_ground() else target.ch))
+        touch()
+        return used
     except Exception as error:
         log("ability failed", error)
         return False
@@ -247,6 +253,7 @@ def _cast_spells(me, enemies, focus):
         if ab.is_shield() and any(u.pos.chebyshev_distance(me.position()) <= 4 for u in enemies):
             try:
                 if ab.use():
+                    touch()
                     return True
             except Exception:
                 pass
@@ -258,6 +265,7 @@ def _basic_attack(me, target):
         return False
     try:
         me.attack(target.ch)
+        touch()
         return True
     except Exception as error:
         log("attack failed", error)
@@ -293,6 +301,7 @@ def fight_turn(me, enemies):
             if ab.is_ready() and ab.is_attack_reset():
                 try:
                     if ab.use():
+                        touch()
                         _basic_attack(me, focus)
                         break
                 except Exception:
@@ -310,12 +319,27 @@ def _danger_zone(enemies):
 
 def _dash_landings(me, blocked):
     pos = me.position()
-    obstacles = (game_map.walls() | game_map.altars() | game_map.spawn_region(Team.ENEMY)
-                 | cambc.vision.champion_tiles() | cambc.vision.camp_tiles())
-    obstacles.set(pos, False)
+    obstacles = dash_blocked(pos)
     landings = obstacles.reachable_tiles(pos, 2) & ~blocked
     landings.set(pos, False)
     return landings.positions()
+
+
+_home = None
+
+
+def _home_field():
+    """Distances to the ally spawn around the terrain (static: computed once, ~430k fuel).
+
+    Units are left out on purpose: it is only used to score tiles and to decide whether
+    a recall is worth it, and the candidate tiles are filtered against the units anyway.
+    """
+    global _home
+    if _home is None:
+        terrain = terrain_blocked()
+        _home = cambc.DistanceField()
+        _home.compute(terrain, game_map.spawn_region(Team.ALLY) & ~terrain, cambc.Bitboard())
+    return _home
 
 
 def _escape(me, enemies):
@@ -330,9 +354,7 @@ def _escape_from(me, epos):
     """
     pos = me.position()
     blocked = _blocked()
-    home = game_map.spawn_region(Team.ALLY) & ~blocked
-    field = cambc.DistanceField()
-    field.compute(blocked, home, cambc.Bitboard())
+    field = _home_field()
 
     def score(tile):
         d = field.get(tile)
@@ -356,7 +378,9 @@ def _escape_from(me, epos):
         return False
     if best_dash is not None:
         try:
-            return bool(best_dash.use(best))
+            dashed = bool(best_dash.use(best))
+            touch()
+            return dashed
         except Exception as error:
             log("escape dash failed", error)
             return False
@@ -409,13 +433,11 @@ def retreat_no_enemies(me, st):
         return True
 
     blocked = _blocked()
-    home = game_map.spawn_region(Team.ALLY) & ~blocked
-    field = cambc.DistanceField()
-    field.compute(blocked, home, cambc.Bitboard())
-    dist = field.get(me.position())
+    dist = _home_field().get(me.position())
     if dist >= RECALL_MIN_DIST and st.start_recall(me):
         return True
-    step_towards(me, blocked, home)                 # close to home (or the recall failed): walk
+    home = game_map.spawn_region(Team.ALLY) & ~blocked
+    step_towards(me, blocked, home, key=("home",))  # close to home (or the recall failed): walk
     return True
 
 
@@ -484,7 +506,7 @@ def rejoin(me, st):
     if _chased:
         # We followed the enemy: re-plan the camp from where the chase ended (never near the
         # enemy spawn). Forced when the chase took us far from the current target.
-        target = camp_position(cambc.shared_memory[TARGET_ID_BYTE]) if cambc.shared_memory[TARGET_ID_BYTE] != NONE else None
+        target = camp_position(MEM[TARGET_ID_BYTE]) if MEM[TARGET_ID_BYTE] != NONE else None
         far = target is not None and target.chebyshev_distance(me.position()) > REPLAN_FAR_DIST
         st.request_replan(me.position(), force=far)
     _chased = False
@@ -499,7 +521,7 @@ def visible_away_allies(me):
     """Allies in vision that are AWAY: the ones that "informed" us about the hunt."""
     name = me.champion_name()
     out = []
-    for ch in cambc.champions(Team.ALLY):
+    for ch in ally_champions():
         try:
             if ch.champion_name() != name and is_away_name(ch.champion_name()):
                 out.append(ch)
@@ -545,7 +567,7 @@ def _walk_near(me, centre, radius, fallback_radius):
     if goals.is_empty():
         goals = tiles_around(centre, fallback_radius) & ~blocked
     if not goals.is_empty():
-        step_towards(me, blocked, goals)
+        step_towards(me, blocked, goals, key=("near", centre.x, centre.y, radius))
 
 
 def away_turn(me, st):
