@@ -3,7 +3,7 @@ import cambc
 from cambc import game_map
 from bots.camp_fight import (
     clear_camp, report_dead, focused_camp, has_arrived,
-    blocked_tiles, tiles_around, MILESTONES_BYTE, SQUAD
+    blocked_tiles, tiles_around, safe_move, MILESTONES_BYTE, SQUAD
 )
 
 import bots.helper as helper
@@ -107,7 +107,7 @@ def move_towards(target):
     direction = field.next_move_from(me.position())
     if direction is None:
         return False
-    return me.move(direction)
+    return safe_move(me, direction)
 
 
 class Ryth:

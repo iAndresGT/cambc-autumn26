@@ -3,7 +3,7 @@ import cambc
 from cambc import game_map
 from bots.camp_fight import (
     clear_camp, report_dead, focused_camp, has_arrived,
-    blocked_tiles, tiles_around, MILESTONES_BYTE, SQUAD
+    blocked_tiles, tiles_around, safe_move, MILESTONES_BYTE, SQUAD
 )
 
 import bots.helper as helper
@@ -158,24 +158,27 @@ def move_towards(target):
                         best_score = combo_score
                         best_action = ("DASH_AND_WALK", landing, walk_after)
 
-    # 3. Execution
+    # 3. Execution (never raise: newly revealed units can make a planned tile illegal)
     if best_action is None:
         return False
 
     action_type = best_action[0]
-    if action_type == "WALK":
-        return me.move(best_action[1])
-    elif action_type == "DASH_ONLY":
-        return dash_ability.use(best_action[1])
-    elif action_type == "DASH_AND_WALK":
-        landing, walk_after = best_action[1], best_action[2]
-        if dash_ability.use(landing):
-            me.move(walk_after)
-            return True
+    try:
+        if action_type == "WALK":
+            return safe_move(me, best_action[1])
+        elif action_type == "DASH_ONLY":
+            return dash_ability.use(best_action[1])
+        elif action_type == "DASH_AND_WALK":
+            landing, walk_after = best_action[1], best_action[2]
+            if dash_ability.use(landing):
+                # Vision changed after the dash: skip the walk if the tile is now taken.
+                safe_move(me, walk_after)
+                return True
+            return False
+    except Exception:
         return False
 
     return False
-
 
 class Vendetta:
     def __init__(self):

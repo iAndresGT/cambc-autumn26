@@ -9,7 +9,7 @@ Team = cambc.Team
 # Champions that take part in the fight (edit to match the draft).
 SQUAD = [CT.RYTH, CT.TAVI, CT.VENDETTA]
 FULL_MASK = (1 << len(SQUAD)) - 1
-START_FIGHT_THRESHOLD = 0.25  # damage / camp_health - camp_damage / health >= this to start fight
+START_FIGHT_THRESHOLD = 0.0  # damage / camp_health - camp_damage / health >= this to start fight
 
 # Shared memory layout (8 bytes available):
 ARRIVED_BYTE = 0       # bitmask of squad members in position next to the camp
@@ -48,6 +48,20 @@ def report_dead(dead):
     _set_flag(DEAD_BYTE, dead)
     if dead:
         _set_flag(ARRIVED_BYTE, False)
+
+
+def safe_move(me, delta):
+    """me.move() that never raises.
+
+    The engine raises "Known occupied destination" when the tile turns out to be
+    occupied by a unit we had not seen when planning (e.g. an ally revealed by
+    vision changing after a dash or an earlier move this turn). The turn must not
+    be aborted for that: just report that we did not move.
+    """
+    try:
+        return me.move(delta)
+    except Exception:
+        return False
 
 
 _camp_stats_cache = {}
@@ -114,8 +128,15 @@ def tiles_around(position, radius):
 def live_camps(target):
     # Visible, alive monsters of the camp group that spawns at `target`.
     spawn_tiles = game_map.camp(target).camp_group().spawn_tiles()
-    return [camp for camp in cambc.vision.camps()
-            if spawn_tiles.is_set(camp.spawn_position()) and camp.health() > 0]
+    alive = []
+    for camp in cambc.vision.camps():
+        try:
+            if spawn_tiles.is_set(camp.spawn_position()) and camp.health() > 0:
+                camp.position()  # must still be readable: a camp killed or hidden
+                alive.append(camp)  # this very turn raises "no visible entity"
+        except Exception:
+            continue
+    return alive
 
 
 def focused_camp(target):
@@ -235,8 +256,11 @@ def on_capture_complete(me, target):
 
 def _in_range(camps, tiles):
     for camp in camps:
-        if tiles.is_set(camp.position()):
-            return camp
+        try:
+            if tiles.is_set(camp.position()):
+                return camp
+        except Exception:  # camp died / left vision after the list was built
+            continue
     return None
 
 
@@ -296,7 +320,7 @@ def _fight(me, target):
             field.compute(blocked, goals, cambc.Bitboard())
             step = field.next_move_from(me.position())
             if step is not None:
-                me.move(step)
+                safe_move(me, step)
 
     _attack(me, camps)
     _cast(me, camps)
@@ -315,7 +339,10 @@ def clear_camp(target):
         _set_flag(ARRIVED_BYTE, True)
         _set_aggro_priority(me)
         if squad_ready(target):
-            _fight(me, target)
+            try:
+                _fight(me, target)
+            except Exception:  # never abort the turn for a stale camp / blocked step
+                pass
         return False
 
     # Monsters are dead: unflag arrival so squad does not deadlock on next camp
@@ -333,7 +360,7 @@ def clear_camp(target):
             step_off = tiles_around(me.position(), 1) & ~spawn_tiles & ~blocked
             if not step_off.is_empty():
                 step = step_off.positions()[0] - me.position()
-                me.move(step)
+                safe_move(me, step)
         return True
 
     # Phase 3: Designated capturer handles 5-round countdown
@@ -352,7 +379,7 @@ def clear_camp(target):
             field.compute(blocked, goals, cambc.Bitboard())
             step = field.next_move_from(me.position())
             if step is not None:
-                me.move(step)
+                safe_move(me, step)
         return False
 
     # Standing on spawn tile waiting for capture completion
