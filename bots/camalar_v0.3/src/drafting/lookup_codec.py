@@ -94,6 +94,29 @@ def camp_priority(gems, gold, dist, value_priority, gold_priority,
     return value / max(dist, 1)
 
 
+def danger_score(damage, health, enemy_damage, enemy_health):
+    """How much the visible enemy champions threaten us (mirror of camp_scores).
+
+    camp_scores():  damage / camp_health - camp_damage / health   (our advantage)
+    danger_score(): enemy_damage / health - damage / enemy_health (their advantage)
+
+    damage / health are ours (the squad in vision), enemy_damage / enemy_health
+    the sum over the enemy champions in vision. No enemy in vision gives 0.0.
+    Positive when the enemies are stronger than us, negative when we are.
+    """
+    if enemy_health <= 0:
+        return 0.0
+    return enemy_damage / max(health, 1) - damage / max(enemy_health, 1)
+
+
+def altar_score(gems, threshold, dist, health, max_health, danger):
+    """(gems - threshold) / dist * (max_health / health) * danger; 0.0 if unreachable."""
+    if dist == math.inf:
+        return 0.0
+    # Distinct nodes sharing a tile would give dist 0; avoid dividing by zero.
+    return (gems - threshold) / max(dist, 1) * (max_health / max(health, 1)) * danger
+
+
 def _u16(value):
     return max(0, min(U16_MAX, int(round(value))))
 
@@ -363,6 +386,22 @@ class LookupTables:
             scores[node["label"]] = self.entry_at(i, j) * (
                 damage / stats["health"] - stats["damage"] / health)
         return scores
+
+    def altar_scores(self, src, gems, threshold, health, max_health, danger):
+        """{altar label: score} for the altar saved for src (S or a camp), node -> altar.
+
+        score = (gems - threshold) / dist_to_altar * (max_health / health) * danger
+
+        Only the NEAREST altar of src is stored, so the result has at most one
+        entry (empty when no altar is reachable). A score <= 0 means "keep
+        fighting" (not enough gems, or no danger); the bigger it is, the more
+        urgent it is to go and tribute. See danger_score() for `danger`.
+        """
+        nearest = self.nearest_altar(src)
+        if nearest is None:
+            return {}
+        label, dist = nearest
+        return {label: altar_score(gems, threshold, dist, health, max_health, danger)}
 
     def best_camps_from(self, src, damage, health):
         """Camp labels from src ordered by descending camp_scores()."""

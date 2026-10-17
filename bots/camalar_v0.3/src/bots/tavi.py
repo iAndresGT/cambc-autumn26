@@ -142,6 +142,10 @@ class Tavi:
             self.targets = compute_targets()
             self.index = 0
 
+        # Carrying enough gems for the danger around: walk to an altar and tribute
+        if helper.save_gems(current_node):
+            return
+
         if self.targets is None:
             return
 

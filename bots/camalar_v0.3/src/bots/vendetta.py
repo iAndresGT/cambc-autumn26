@@ -210,6 +210,10 @@ class Vendetta:
             self.targets = compute_targets()
             self.index = 0
 
+        # Carrying enough gems for the danger around: walk to an altar and tribute
+        if helper.save_gems(current_node):
+            return
+
         # Milestone recall: recall to base once when 150g is reached to buy emblem
         milestones = cambc.shared_memory[MILESTONES_BYTE]
         vendetta_done = bool(milestones & (1 << SQUAD.index(cambc.ChampionType.VENDETTA)))

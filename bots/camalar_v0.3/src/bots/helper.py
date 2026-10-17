@@ -1,9 +1,10 @@
-from cambc import game_map
+﻿from cambc import game_map
 import math
 import sys
 import cambc
 
 from bots.camp_fight import SQUAD, DEAD_BYTE
+from drafting import lookup_codec
 
 Team = cambc.Team
 CT = cambc.ChampionType
@@ -108,6 +109,121 @@ def damage_and_health(only=None):
         t_hth += _health_of(name, health, focus)
 
     return t_dmg, t_hth
+
+
+# ------------------------------------------------------------ saving gems (altars)
+
+GEM_THRESHOLD = 30          # carried gems that are "safe": only the excess counts
+DANGER_FLOOR = 0.05         # danger used when the enemies in vision are not stronger
+SAVE_SCORE_THRESHOLD = 0.05  # go and tribute when altar score >= this
+
+_saving = False             # committed to walk to an altar and tribute
+
+
+def enemy_danger():
+    """danger_score() of the squad in vision against the enemy champions in vision.
+
+    Never below DANGER_FLOOR, so that carrying plenty of gems close to an altar
+    is still worth tributing when no enemy is around.
+    """
+    damage, health = damage_and_health()
+    enemy_damage = 0.0
+    enemy_health = 0.0
+    for ch in cambc.champions(Team.ENEMY):
+        try:
+            if not ch.is_alive():
+                continue
+            name, focus = ch.champion_name(), ch.focus()
+            enemy_damage += _strength_of(name, ch.strength(), focus)
+            enemy_health += _health_of(name, ch.health(), focus)
+        except Exception:  # left vision / died while reading it
+            continue
+    return max(DANGER_FLOOR,
+               lookup_codec.danger_score(damage, health, enemy_damage, enemy_health))
+
+
+def _dilate(board):
+    """Board grown by one tile in all 8 directions (native shifts)."""
+    row = board | board.shift_right(1) | board.shift_right(-1)
+    return row | row.shift_up(1) | row.shift_up(-1)
+
+
+def _walk_blocked():
+    me = cambc.me()
+    blocked = (game_map.walls() | game_map.holes() | game_map.altars()
+               | game_map.spawn_region(Team.ENEMY) | cambc.vision.champion_tiles()
+               | cambc.vision.camp_tiles() | cambc.vision.teleport_tiles())
+    blocked.set(me.position(), False)
+    return blocked
+
+
+def save_gems(node):
+    """Walk to an altar and tribute the carried gems when it is worth it.
+
+    node: label of the lookup node the champion is at (the last cleared camp,
+    or "S"); its stored nearest altar gives dist_to_altar. Starts when
+        altar score = (gems - GEM_THRESHOLD) / dist_to_altar
+                      * (max_health / health) * enemy_danger()
+    reaches SAVE_SCORE_THRESHOLD, and then keeps going until the bag is empty.
+
+    Returns True when the champion is busy saving (the caller must skip the rest
+    of its turn), False when it should carry on as usual.
+    """
+    global _saving
+    from bots.camp_fight import ARRIVED_BYTE, _set_flag, safe_move  # lazy: avoid import cycle
+
+    me = cambc.me()
+    if me.is_submitting_gems():
+        return True
+    gems = me.gem_count()
+    if gems <= 0:
+        _saving = False
+        return False
+
+    if not _saving:
+        tables = lookup_codec.load()
+        if not tables:
+            return False
+        scores = tables.altar_scores(node, gems, GEM_THRESHOLD, me.health(),
+                                     me.max_health(), enemy_danger())
+        if not scores or max(scores.values()) < SAVE_SCORE_THRESHOLD:
+            return False
+        _saving = True
+        _set_flag(ARRIVED_BYTE, False)      # leaving the camp fight
+
+    altars = game_map.altars()
+    pos = me.position()
+    touching = _adjacent_altar(pos, altars)
+    if touching is not None:
+        try:
+            me.submit_gems(touching)
+        except Exception:
+            pass
+        return True
+
+    if not me.can_move():
+        return True
+    blocked = _walk_blocked()
+    goals = _dilate(altars) & ~blocked
+    if goals.is_empty():
+        _saving = False
+        return False
+    field = cambc.DistanceField()
+    field.compute(blocked, goals, cambc.Bitboard())
+    step = field.next_move_from(pos)
+    if step is None:                         # unreachable: give up, keep fighting
+        _saving = False
+        return False
+    safe_move(me, step)
+    return True
+
+
+def _adjacent_altar(pos, altars):
+    """An altar tile within Chebyshev distance 1 of pos, or None."""
+    near = cambc.Bitboard()
+    near.draw_chebyshev(pos, 1)
+    near &= altars
+    return None if near.is_empty() else near.positions()[0]
 
 
 def respawn_round(target):
