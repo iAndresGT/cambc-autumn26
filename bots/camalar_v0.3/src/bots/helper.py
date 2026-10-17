@@ -1,28 +1,14 @@
 ﻿from cambc import game_map
 import math
-import sys
 import cambc
 
-from bots.camp_fight import SQUAD, DEAD_BYTE
+from bots.common import (  # noqa: F401  (log / ECHO_STDERR are re-exported: draft.py imports log from here)
+    SQUAD, ARRIVED_BYTE, ECHO_STDERR, log, _is_dead, _set_flag, safe_move,
+)
 from drafting import lookup_codec
 
 Team = cambc.Team
 CT = cambc.ChampionType
-
-# Set to True to also echo logs to stderr, which `cambc run` shows live in the
-# terminal as "team X: ...". With False they only go to team-X.stdout in the replay bundle.
-ECHO_STDERR = False
-
-
-def log(*args):
-    """Shared logger. Tags each line with the champion (or DRAFT before it exists)."""
-    try:
-        tag = CT.to_string(cambc.me().champion_name()).split(".")[-1]
-    except Exception:
-        tag = "DRAFT"
-    print(f"[{tag}]", *args, flush=True)
-    if ECHO_STDERR:
-        print(f"[{tag}]", *args, file=sys.stderr, flush=True)
 
 FOCUS_MULTIPLIERS = {
     CT.CASSI: 2.0,
@@ -40,7 +26,7 @@ HEALTH_MULTIPLIERS = {
     CT.CASSI: 0.4,
     CT.ISSAC: 0.7,
     CT.RYTH: 1.0,
-    CT.VESPER_VALE: 0.0,
+    CT.VESPER_VALE: 0.4,
     CT.PRISM: 0.4,       
     CT.STELLAR: 0.4,     
     CT.VENDETTA: 0.7,
@@ -54,18 +40,21 @@ HEALTH_MULTIPLIERS = {
 _last_seen = {}
 
 
-def _is_dead(name) -> bool:
-    if name not in SQUAD:
-        return False
-    return bool(cambc.shared_memory[DEAD_BYTE] & (1 << SQUAD.index(name)))
-
-
 def observe_allies():
-    """Save the details of every ally currently in vision. Call once per turn."""
+    """Save the details of every ally currently in vision (and ourselves). Call once per turn.
+
+    Max health is stored instead of current health, so a wounded ally does not
+    lower the estimate of what the squad can take.
+    """
+    me = cambc.me()
+    try:
+        _last_seen[me.champion_name()] = (me.strength(), me.focus(), me.max_health())
+    except Exception:
+        pass
     for ch in cambc.champions(Team.ALLY):
         try:
-            _last_seen[ch.champion_name()] = (ch.strength(), ch.focus(), ch.health())
-        except Exception:  # not in vision: keep the previous snapshot
+            _last_seen[ch.champion_name()] = (ch.strength(), ch.focus(), ch.max_health())
+        except Exception:  # listed but not readable (not in vision): keep the previous snapshot
             pass
 
 
@@ -89,12 +78,7 @@ def damage_and_health(only=None):
     """
     observe_allies()
 
-    if only is not None:
-        names = set(only)
-    else:
-        names = {cambc.me().champion_name()}
-        for ch in cambc.champions(Team.ALLY):
-            names.add(ch.champion_name())
+    names = set(only) if only is not None else {n for n in SQUAD if not _is_dead(n)}
 
     t_dmg = 0.0
     t_hth = 0.0
@@ -116,6 +100,7 @@ def damage_and_health(only=None):
 GEM_THRESHOLD = 30          # carried gems that are "safe": only the excess counts
 DANGER_FLOOR = 0.05         # danger used when the enemies in vision are not stronger
 SAVE_SCORE_THRESHOLD = 0.05  # go and tribute when altar score >= this
+FORCE_ALTAR_DISTANCE = 5    # retreating: tribute first if the altar is at most this far (a recall takes 5 turns)
 
 _saving = False             # committed to walk to an altar and tribute
 
@@ -157,7 +142,18 @@ def _walk_blocked():
     return blocked
 
 
-def save_gems(node):
+def is_saving():
+    """True while the champion is committed to walk to an altar and tribute."""
+    return _saving
+
+
+def cancel_saving():
+    """Give up the walk to the altar (the champion has something more urgent to do)."""
+    global _saving
+    _saving = False
+
+
+def save_gems(node, force=False):
     """Walk to an altar and tribute the carried gems when it is worth it.
 
     node: label of the lookup node the champion is at (the last cleared camp,
@@ -166,11 +162,14 @@ def save_gems(node):
                       * (max_health / health) * enemy_danger()
     reaches SAVE_SCORE_THRESHOLD, and then keeps going until the bag is empty.
 
+    force: used when retreating. Ignores the score and starts as soon as the
+    nearest altar of `node` is no farther than FORCE_ALTAR_DISTANCE (about the
+    time a recall takes), otherwise a recall is the better way out.
+
     Returns True when the champion is busy saving (the caller must skip the rest
     of its turn), False when it should carry on as usual.
     """
     global _saving
-    from bots.camp_fight import ARRIVED_BYTE, _set_flag, safe_move  # lazy: avoid import cycle
 
     me = cambc.me()
     if me.is_submitting_gems():
@@ -184,11 +183,17 @@ def save_gems(node):
         tables = lookup_codec.load()
         if not tables:
             return False
-        scores = tables.altar_scores(node, gems, GEM_THRESHOLD, me.health(),
-                                     me.max_health(), enemy_danger())
-        if not scores or max(scores.values()) < SAVE_SCORE_THRESHOLD:
-            return False
+        if force:
+            nearest = tables.nearest_altar(node)
+            if nearest is None or nearest[1] > FORCE_ALTAR_DISTANCE:
+                return False
+        else:
+            scores = tables.altar_scores(node, gems, GEM_THRESHOLD, me.health(),
+                                         me.max_health(), enemy_danger())
+            if not scores or max(scores.values()) < SAVE_SCORE_THRESHOLD:
+                return False
         _saving = True
+        log("tribute started from", node, "gems", gems, "at", me.position(), "force", force)
         _set_flag(ARRIVED_BYTE, False)      # leaving the camp fight
 
     altars = game_map.altars()
@@ -197,8 +202,8 @@ def save_gems(node):
     if touching is not None:
         try:
             me.submit_gems(touching)
-        except Exception:
-            pass
+        except Exception as error:
+            log("submit_gems failed", error)
         return True
 
     if not me.can_move():

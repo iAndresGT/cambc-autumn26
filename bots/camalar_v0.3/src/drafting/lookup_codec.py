@@ -114,7 +114,7 @@ def altar_score(gems, threshold, dist, health, max_health, danger):
     if dist == math.inf:
         return 0.0
     # Distinct nodes sharing a tile would give dist 0; avoid dividing by zero.
-    return (gems - threshold) / max(dist, 1) * (max_health / max(health, 1)) * danger
+    return (gems - threshold) / max(1.5 * dist, 1) * (max_health / max(health, 1)) * danger
 
 
 def _u16(value):
