@@ -1,10 +1,9 @@
-import sys
-
 import cambc
 from drafting import lookup_codec
 
 # Native building blocks: map() over these runs whole rows without Python bytecode.
 from operator import itemgetter
+from bots.helper import log
 
 PRIORITY = [
     cambc.ChampionDraft.RYTH,
@@ -53,12 +52,6 @@ _row_buffer = None                          # allocated by the first _bfs()
 def _mark(name):
     """Remember the fuel left at this point; logged once by prepare_lookup_tables."""
     _fuel_marks.append((name, cambc.fuel_remaining()))
-
-
-def log(*args):
-    # flush=True por si la salida se bufferiza y se pierde al terminar el turno
-    print("[draft]", *args, flush=True)
-    print("[draft-err]", *args, file=sys.stderr, flush=True)
 
 
 # Fuel notes: Python is very expensive in the sandbox (thousands of fuel per

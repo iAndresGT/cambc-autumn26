@@ -1,13 +1,13 @@
 """Tavi: ranged spellcaster and remote shopper, target clearing and capture."""
 import cambc
 import math
-import sys
 from cambc import game_map
 from bots.camp_fight import (
     clear_camp, report_dead, focused_camp, has_arrived,
     blocked_tiles, tiles_around, MILESTONES_BYTE, SQUAD
 )
 
+import bots.helper as helper
 from drafting import lookup_codec
 
 Team = cambc.Team
@@ -18,9 +18,7 @@ CHAMPION_HEALTH = 1200
 current_node = "S"
 cleared_nodes = set()
 
-def log(*args):
-    print("[draft]", *args, flush=True)
-    print("[draft-err]", *args, file=sys.stderr, flush=True)
+log = helper.log
 
 
 def compute_targets():
@@ -28,13 +26,15 @@ def compute_targets():
     tables = lookup_codec.load()
 
     if tables:
-        for label in tables.best_camps_from(current_node, CHAMPION_DAMAGE, CHAMPION_HEALTH):
+        champs_dmg, champs_health = helper.damage_and_health()
+        
+        for label in tables.best_camps_from(current_node, champs_dmg, champs_health):
             if label in cleared_nodes:
                 continue
             if tables.distance(current_node, label) == math.inf:
                 continue
             x, y = tables.camp(label)["coords"]
-            log("Target", label, (x, y), "from", current_node)
+            # Target is logged only by Ryth (same plan for all three).
             return [cambc.Vec2(x, y)]
 
         return []
