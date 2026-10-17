@@ -1,6 +1,5 @@
 """Tavi: ranged spellcaster and remote shopper, target clearing and capture."""
 import cambc
-import math
 from cambc import game_map
 from bots.camp_fight import (
     clear_camp, report_dead, focused_camp, has_arrived,
@@ -18,27 +17,42 @@ CHAMPION_HEALTH = 1200
 current_node = "S"
 cleared_nodes = set()
 
-log = helper.log
+def log(*args):
+    pass  # Targets are logged only by Ryth (same plan for all three).
 
 
-def compute_targets():
-    """Next target(s) as a list of positions."""
+# Next target computed ahead of time while the squad is still together:
+#   precomputed[from_label] = (label, (x, y)) or None (nothing reachable)
+precomputed = {}
+_precomputed_for = set()
+
+
+def compute_targets(use_precomputed=False):
+    """Next target(s) as a list of positions.
+
+    With use_precomputed, returns the plan prepared by precompute_next() instead
+    of recomputing it now (when allies may be out of vision).
+    """
     tables = lookup_codec.load()
 
     if tables:
-        champs_dmg, champs_health = helper.damage_and_health()
-        
-        for label in tables.best_camps_from(current_node, champs_dmg, champs_health):
-            if label in cleared_nodes:
-                continue
-            if tables.distance(current_node, label) == math.inf:
-                continue
-            x, y = tables.camp(label)["coords"]
-            # Target is logged only by Ryth (same plan for all three).
+        if use_precomputed and current_node in precomputed:
+            picked = precomputed.pop(current_node)
+            if picked is not None and picked[0] not in cleared_nodes:
+                label, (x, y) = picked
+                log("Target (precomputed)", label, (x, y), "from", current_node)
+                return [cambc.Vec2(x, y)]
+        else:
+            precomputed.clear()
+            _precomputed_for.clear()
+
+        picked = helper.pick_next_target(tables, current_node, cleared_nodes)
+        if picked is not None:
+            label, (x, y) = picked
+            log("Target", label, (x, y), "from", current_node)
             return [cambc.Vec2(x, y)]
 
         return []
-
     wolves = []
     for group in game_map.camp_groups():
         for camp in group.camps():
@@ -46,6 +60,21 @@ def compute_targets():
                 wolves.append(camp.spawn_position())
     return wolves
 
+
+def precompute_next(target):
+    """Pick the camp after `target` now, with the squad's stats as seen now."""
+    key = (target.x, target.y)
+    if key in _precomputed_for:
+        return
+    _precomputed_for.add(key)
+
+    tables = lookup_codec.load()
+    if not tables:
+        return
+    for label in tables.camp_labels():
+        if tables.camp(label)["coords"] == key:
+            precomputed[label] = helper.pick_next_target(tables, label, cleared_nodes | {label})
+            return
 
 def mark_cleared(target):
     """Make the camp defeated at `target` the current node (lookup tables only)."""
@@ -92,6 +121,7 @@ class Tavi:
         me = cambc.me()
 
         report_dead(not me.is_alive())
+        helper.observe_allies()
 
         if not me.is_alive() or me.is_recalling():
             return
@@ -122,10 +152,11 @@ class Tavi:
                 move_towards(target)
 
             if has_arrived(target):
+                precompute_next(target)  # save squad stats while still together
                 if clear_camp(target):
                     self.index += 1
                     if mark_cleared(target):
-                        self.targets = compute_targets()
+                        self.targets = compute_targets(use_precomputed=True)
                         self.index = 0
 
         # No targets left: recall home

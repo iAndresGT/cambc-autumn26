@@ -1,6 +1,7 @@
 """Coordinated camp clearing and capture shared by all champion bots."""
 import cambc
 from cambc import game_map
+from drafting import lookup_codec
 
 CT = cambc.ChampionType
 Team = cambc.Team
@@ -48,10 +49,57 @@ def report_dead(dead):
         _set_flag(ARRIVED_BYTE, False)
 
 
-def squad_ready():
+_camp_stats_cache = {}
+_engaged = set()   # targets whose fight already started (do not stop mid-fight)
+
+
+def _camp_stats(target):
+    """Lookup-table record ({"health", "damage", ...}) of the camp at `target`."""
+    key = (target.x, target.y)
+    if key not in _camp_stats_cache:
+        record = None
+        tables = lookup_codec.load()
+        if tables:
+            for label in tables.camp_labels():
+                if tables.camp(label)["coords"] == key:
+                    record = tables.camp(label)
+                    break
+        _camp_stats_cache[key] = record
+    return _camp_stats_cache[key]
+
+
+def squad_ready(target):
+    """True when the champions ready next to `target` can start the fight.
+
+    Everyone alive being in position always starts the fight. Otherwise the
+    damage / health of only the ready champions is recalculated and compared
+    against the camp, like camp_scores(): start when
+        damage / camp_health - camp_damage / health >= 0.
+    Once started, the fight is not interrupted if the value later drops.
+    """
+    key = (target.x, target.y)
+    if key in _engaged:
+        return True
+
     arrived = cambc.shared_memory[ARRIVED_BYTE]
     dead = cambc.shared_memory[DEAD_BYTE]
-    return (arrived | dead) & FULL_MASK == FULL_MASK
+    if (arrived | dead) & FULL_MASK == FULL_MASK:
+        _engaged.add(key)
+        return True
+
+    ready = arrived & ~dead & FULL_MASK
+    stats = _camp_stats(target)
+    if not ready or stats is None:
+        return False
+
+    from bots import helper  # lazy: helper imports this module
+    names = [name for i, name in enumerate(SQUAD) if ready & (1 << i)]
+    damage, health = helper.damage_and_health(names)
+    value = damage / stats["health"] - stats["damage"] / max(health, 1)
+    if value < 0:
+        return False
+    _engaged.add(key)
+    return True
 
 
 # ------------------------------------------------------------------- grid & state
@@ -265,12 +313,13 @@ def clear_camp(target):
     if not is_cleared(target):
         _set_flag(ARRIVED_BYTE, True)
         _set_aggro_priority(me)
-        if squad_ready():
+        if squad_ready(target):
             _fight(me, target)
         return False
 
     # Monsters are dead: unflag arrival so squad does not deadlock on next camp
     _set_flag(ARRIVED_BYTE, False)
+    _engaged.discard((target.x, target.y))
 
     group = game_map.camp(target).camp_group()
     spawn_tiles = group.spawn_tiles()
