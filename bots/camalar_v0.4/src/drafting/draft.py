@@ -4,14 +4,10 @@ from drafting import lookup_codec
 # Native building blocks: map() over these runs whole rows without Python bytecode.
 from operator import itemgetter
 from bots.helper import log
+from bots.common import ROSTER
 
-PRIORITY = [
-    cambc.ChampionDraft.RYTH,
-    cambc.ChampionDraft.TAVI,
-    cambc.ChampionDraft.VENDETTA,
-    cambc.ChampionDraft.CASSI_AND_ISSAC,
-    cambc.ChampionDraft.STELLAR
-]
+# Draft order comes from the roster, so the two can never drift apart.
+PRIORITY = [d for d, _ in ROSTER]
 
 # Configuration of the priority score of camp destinations (Lookup Table 1).
 GOLD_PRIORITY = 0.4

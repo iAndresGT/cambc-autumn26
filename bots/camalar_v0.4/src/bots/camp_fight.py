@@ -19,8 +19,8 @@ from cambc import game_map
 
 import bots.helper as helper
 from bots.common import (
-    SQUAD, FULL_MASK, NONE, UNSYNC_SHIFT, log, my_index, safe_move,
-    ARRIVED_BYTE, DEAD_BYTE, MILESTONES_BYTE, ROTATION_BYTE,
+    SQUAD, NONE, CAPTURE_PRIORITY, full_mask, log, my_index, safe_move,
+    ARRIVED_BYTE, DEAD_BYTE, MILESTONES_BYTE, UNSYNC_BYTE,
     TARGET_ID_BYTE, CAPTURE_ID_BYTE, CAPTURER_BYTE, PLAN_SEQ_BYTE,
     _set_flag,
 )
@@ -31,6 +31,8 @@ Team = cambc.Team
 
 START_FIGHT_THRESHOLD = 0.0  # damage / camp_health - camp_damage / health >= this to start fight
 RETREAT_FRACTION = 0.3        # retreat when health < this * max_health and a camp is awake
+# Cassi and Issac die together: retreat earlier so one cannot be killed while the other looks healthy.
+RETREAT_FRACTIONS = {CT.CASSI: 0.5, CT.ISSAC: 0.5}
 FUEL_RESERVE = 1_200_000      # attack_goals() stops spending fuel below this (rest is kept for the turn)
 CAPTURE_TIMEOUT = 60          # rounds a (camp, capturer) pair may stay pending before it is dropped
 RESPAWN_GRACE = 2             # rounds in "Respawning" without a reward before the capture is dropped
@@ -43,10 +45,13 @@ ABILITY_ORDER = {
     CT.RYTH: (0, 1),      # T1: 1xFocus + stun, T2: attack reset
     CT.TAVI: (1, 0),      # T1: 2.2xFocus + stun, T2: attack reset
     CT.VENDETTA: (0,),    # attack reset only
+    CT.STELLAR: (0, 1),
+    CT.CASSI: (0, 1),     # damage first; stun when slot 0 is on cooldown or she walked
+    CT.ISSAC: (0,),       # attack reset only
 }
 
 # Champions that use their dash to travel (walking, fighting approach, capturing, retreating).
-DASHERS = (CT.VENDETTA,)
+DASHERS = (CT.VENDETTA, CT.ISSAC)
 
 # Aggro bias for camp hits
 AGGRO_BIAS = {
@@ -238,11 +243,11 @@ def has_arrived(target):
 # -------------------------------------------------------------------- squad plan
 
 def _alive_mask():
-    return FULL_MASK & ~cambc.shared_memory[DEAD_BYTE]
+    return full_mask() & ~cambc.shared_memory[DEAD_BYTE]
 
 
 def _synced_mask():
-    return FULL_MASK & ~(cambc.shared_memory[DEAD_BYTE] >> UNSYNC_SHIFT)
+    return full_mask() & ~cambc.shared_memory[UNSYNC_BYTE]
 
 
 def leader_index():
@@ -268,10 +273,11 @@ def squad_ready(target):
     if key in _engaged:
         return True
 
-    arrived = cambc.shared_memory[ARRIVED_BYTE] & FULL_MASK
-    dead = cambc.shared_memory[DEAD_BYTE] & FULL_MASK
-    alive_count = bin(FULL_MASK & ~dead).count("1")
-    if (arrived | dead) == FULL_MASK and alive_count >= 2:
+    full = full_mask()
+    arrived = cambc.shared_memory[ARRIVED_BYTE] & full
+    dead = cambc.shared_memory[DEAD_BYTE] & full
+    alive_count = bin(full & ~dead).count("1")
+    if (arrived | dead) == full and alive_count >= 2:
         _engaged.add(key)
         return True
 
@@ -303,29 +309,32 @@ def designated_capturer(target, allowed):
     Runs once, at the kill (or when the capturer has to be replaced); the result
     is stored in CAPTURER and everybody else only reads it. NONE if nobody is allowed.
     """
+    order = [n for n in CAPTURE_PRIORITY if n in SQUAD]
+    if not order:
+        return NONE
+
     def pick(name):
         return SQUAD.index(name) if allowed & (1 << SQUAD.index(name)) else NONE
 
     group = game_map.camp(target).camp_group()
-    # 1. Pure gem camps always go to Vendetta
+    # 1. Pure gem camps: best capturer available
     if group.gold_value() == 0:
-        for member in (CT.VENDETTA, CT.TAVI, CT.RYTH):
+        for member in order:
             if pick(member) != NONE:
                 return pick(member)
         return NONE
 
     milestones = cambc.shared_memory[MILESTONES_BYTE]
 
-    # Phase 1: Milestone priority (Vendetta -> Tavi -> Ryth)
-    for member in (CT.VENDETTA, CT.TAVI, CT.RYTH):
+    # Phase 1: whoever lacks the milestone
+    for member in order:
         if not milestones & (1 << SQUAD.index(member)) and pick(member) != NONE:
             return pick(member)
 
-    # Phase 2: Post-milestone round-robin (Vendetta -> Tavi -> Ryth)
-    rotation_order = [CT.VENDETTA, CT.TAVI, CT.RYTH]
-    start = cambc.shared_memory[ROTATION_BYTE] % len(rotation_order)
-    for k in range(len(rotation_order)):
-        candidate = pick(rotation_order[(start + k) % len(rotation_order)])
+    # Phase 2: round-robin
+    start = cambc.shared_memory[PLAN_SEQ_BYTE] % len(order)
+    for k in range(len(order)):
+        candidate = pick(order[(start + k) % len(order)])
         if candidate != NONE:
             return candidate
     return NONE
@@ -339,7 +348,7 @@ def elect_capturer(target, exclude=0):
 
 
 def on_capture_complete(me, target, gold=None, milestones=None):
-    """Update milestones / rotation after a VERIFIED capture. Never buys anything.
+    """Update milestones after a VERIFIED capture. Never buys anything.
 
     gold / milestones: values at the start of the turn (a purchase made earlier in
     the same turn must not hide that the 150g milestone was just reached).
@@ -355,9 +364,6 @@ def on_capture_complete(me, target, gold=None, milestones=None):
     if not milestones & bit:
         if gold >= MILESTONE_GOLD:
             cambc.shared_memory[MILESTONES_BYTE] |= bit
-    else:
-        # Post-milestone round-robin increment
-        cambc.shared_memory[ROTATION_BYTE] = (cambc.shared_memory[ROTATION_BYTE] + 1) % 256
 
 
 def clear_capture(capture_id):
@@ -618,7 +624,7 @@ class SquadState:
                 "arrived", arrived, "retreat", _retreating, "synced", self.synced, "node", self.node)
 
     def publish_sync(self):
-        _set_flag(DEAD_BYTE, not self.synced, UNSYNC_SHIFT)
+        _set_flag(UNSYNC_BYTE, not self.synced)
 
     def go_down(self, dead):
         """Death or recall: the plan this bot holds is stale (bug 9)."""
@@ -914,7 +920,8 @@ class SquadState:
         """
         global _retreating
         camps = live_camps(target) if target is not None else []
-        low = me.health() < RETREAT_FRACTION * me.max_health()
+        fraction = RETREAT_FRACTIONS.get(me.champion_name(), RETREAT_FRACTION)
+        low = me.health() < fraction * me.max_health()
         if not _retreating:
             if not (low and camps):
                 return False
