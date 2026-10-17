@@ -1,5 +1,4 @@
 ﻿from cambc import game_map
-import math
 import cambc
 
 from bots.common import (  # noqa: F401  (log / ECHO_STDERR are re-exported: draft.py imports log from here)
@@ -36,6 +35,15 @@ HEALTH_MULTIPLIERS = {
     CT.MARCELLA: 0.4,
     CT.TAVI: 0.3,
 }
+
+def _extend(table, entries):
+    for name, value in entries.items():
+        ct = getattr(CT, name, None)      # tolerate enum names that don't exist
+        if ct is not None:
+            table[ct] = value
+
+_extend(FOCUS_MULTIPLIERS,  {"REN": 1.45, "VARG": 0.0, "WILLOW": 0.0})
+_extend(HEALTH_MULTIPLIERS, {"REN": 0.2,  "VARG": 2.5, "WILLOW": 3.0})
 
 
 

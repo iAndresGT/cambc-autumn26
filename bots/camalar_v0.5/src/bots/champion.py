@@ -8,7 +8,7 @@ from cambc import game_map
 from bots.camp_fight import (
     SquadState, report_dead, focused_camp, blocked_tiles, approach_goals, step_towards,
 )
-from bots.common import SQUAD, init_squad, new_turn, walk_blocked, MEM
+from bots.common import SQUAD, init_squad, new_turn
 import bots.builds as builds
 from bots.builds import BUILDS
 import bots.helper as helper

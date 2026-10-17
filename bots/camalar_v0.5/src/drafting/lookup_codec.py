@@ -51,6 +51,7 @@ is moved as raw bytes and the decoder computes matrix entries only on demand.
 
 import math
 import struct
+from bots.common import log
 
 MAGIC = b"LT"
 VERSION = 4
@@ -410,6 +411,10 @@ class LookupTables:
                 neg, key = False, -score        # positives first: descending
             if best is None or neg < best_neg or (neg == best_neg and key < best_key):
                 best, best_neg, best_key = label, neg, key
+                bscore = score
+                bentry = entry
+
+        log("[La mejor puntuación: ]", bscore, "with entry = ", bentry)
         return best
 
     def _build_row(self, i):

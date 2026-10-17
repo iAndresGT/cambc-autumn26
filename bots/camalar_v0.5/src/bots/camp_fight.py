@@ -149,6 +149,7 @@ def _camp_stats(target):
 # ------------------------------------------------------------------- grid & state
 
 _engaged = set()        # targets whose fight already started (do not stop mid-fight)
+_engaged_absent = {}    # target key -> dead|away mask when the fight was engaged
 _saw_alive = set()      # targets for which live monsters were seen since they were published
 _cleared_latch = {}     # target key -> round it was first seen cleared (bug 8)
 _goal_cache = {}        # (x, y, range, champion) -> [goals, pending ring tiles] (bug 5)
@@ -347,18 +348,21 @@ def squad_ready(target):
     Once started, the fight is not interrupted if the value later drops.
     """
     key = (target.x, target.y)
-    if key in _engaged:
-        return True
-
     full = full_mask()
     arrived = MEM[ARRIVED_BYTE] & full
     dead = MEM[DEAD_BYTE] & full
     away = away_mask() & full
     absent = dead | away
+
+    if key in _engaged:
+        if _engaged_absent.get(key, absent) == absent:
+            return True
+        _engaged.discard(key)           # someone left / came back: judge again
+
     alive_count = bin(full & ~absent).count("1")
-    # With somebody away the shortcut is off: the present champions go through the value test.
     if away == 0 and (arrived | dead) == full and alive_count >= 2:
         _engaged.add(key)
+        _engaged_absent[key] = absent
         return True
 
     ready = arrived & ~absent
@@ -373,6 +377,7 @@ def squad_ready(target):
     if value < threshold:
         return False
     _engaged.add(key)
+    _engaged_absent[key] = absent
     return True
 
 
@@ -641,10 +646,14 @@ def _fight(me, target):
         blocked = blocked_tiles(target)
         goals = approach_goals(focus.position(), me, blocked)
         if not goals.is_empty():
-            step_towards(me, blocked, goals)
+            gap = me.position().chebyshev_distance(focus.position())
+            step_towards(me, blocked, goals, allow_dash=gap > 4)
 
     _cast(me, camps, "spell")   # before the attack, while movement is still unspent
-    _attack(me, camps)
+    if is_cleared(target):
+        return
+    if _attack(me, camps) and is_cleared(target):
+        return                  # killing blow: the caller reports it this turn
     _cast(me, camps, "reset")   # no-op if the spell already used this turn's cast
 
 
@@ -868,7 +877,10 @@ class SquadState:
             old_label = camp_label(mem[TARGET_ID_BYTE])
             excluded = excluded | camps_near_enemy_base() | ({old_label} if old_label else set())
             node = self.tribute_node(cambc.me())
-        picked = helper.pick_next_target(tables, node, excluded)
+        base = camps_near_enemy_base()
+        picked = helper.pick_next_target(tables, node, excluded | base)
+        if picked is None and not replan:       # nothing else exists: allow them again
+            picked = helper.pick_next_target(tables, node, excluded)
         if picked is None:
             if replan:                      # nothing better: keep the current target
                 mem[ARRIVED_BYTE] &= ~REPLAN_REQUEST_BIT & 0xFF
@@ -972,7 +984,9 @@ class SquadState:
                     _fight(me, target)
                 except Exception as error:  # never abort the turn for a stale camp / blocked step
                     log("fight failed", error)
-            return
+            # A hit that finishes the camp is handled now, same as finding it already dead.
+            if not is_cleared(target):
+                return
 
         _engaged.discard(key)
         self.declare_kill(me, target, tid)
