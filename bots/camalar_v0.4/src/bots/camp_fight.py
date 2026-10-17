@@ -484,12 +484,8 @@ def _excludes_walking(ability):
         return True
 
 
-def _cast(me, camps):
-    """Cast the first usable ability.
-
-    Spells that exclude walking cannot follow a move made earlier this turn
-    (they would raise), so those are skipped once can_move() is spent.
-    """
+def _cast(me, camps, kind="any"):
+    """kind: "spell" = only non-reset abilities, "reset" = only attack resets."""
     if not me.can_cast():
         return False
     walked = not me.can_move()
@@ -497,12 +493,17 @@ def _cast(me, camps):
         ability = me.abilities()[slot]
         if not ability.is_ready():
             continue
+        is_reset = ability.is_attack_reset()
+        if kind == "spell" and is_reset:
+            continue
+        if kind == "reset" and not is_reset:
+            continue
         if walked and _excludes_walking(ability):
             continue
         try:
-            if ability.is_attack_reset():
+            if is_reset:
                 if me.can_attack():
-                    continue                      # nothing to reset yet
+                    continue
                 if ability.use():
                     _attack(me, camps)
                     return True
@@ -513,7 +514,7 @@ def _cast(me, camps):
                 if ability.use(camp.position() if ability.can_target_ground() else camp):
                     return True
         except Exception as error:
-            log("cast failed", slot, error)       # never silent
+            log("cast failed", slot, error)
     return False
 
 
@@ -537,8 +538,9 @@ def _fight(me, target):
         if not goals.is_empty():
             step_towards(me, blocked, goals)
 
+    _cast(me, camps, "spell")   # before the attack, while movement is still unspent
     _attack(me, camps)
-    _cast(me, camps)
+    _cast(me, camps, "reset")   # no-op if the spell already used this turn's cast
 
 
 def _walk_to(me, goals, target):
