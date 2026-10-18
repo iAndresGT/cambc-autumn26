@@ -108,8 +108,7 @@ class ChampionBot:
             elif gold >= 300:
                 should_recall = True
 
-            if should_recall and not st.is_in_danger(me):
-                if st.start_recall(me):
-                    return
+            if should_recall and st.safe_recall(me):
+                return
 
         st.squad_turn(me, self.move_towards)

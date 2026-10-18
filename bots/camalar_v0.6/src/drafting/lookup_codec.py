@@ -399,18 +399,17 @@ class LookupTables:
         if row is None:
             row = self._rows[i] = self._build_row(i)
         best = None
-        best_key = 0.0
+        best_key = None
         for label, entry, camp_health, camp_damage, reachable in row:
             if not reachable or label in excluded:
                 continue
             advantage = damage / camp_health - camp_damage / health
             if advantage < 0:
-                key = -advantage    # nearest to 0; the lookup entry is ignored
+                key = (0, advantage)            # less negative = better
             else:
-                key = entry * advantage
-            if best is None or best_key < key:
+                key = (1, entry * advantage)
+            if best_key is None or key > best_key:
                 best, best_key = label, key
-
         return best
 
     def _build_row(self, i):
@@ -490,14 +489,12 @@ class LookupTables:
         if row is None:
             row = self._rows[i] = self._build_row(i)
         keyed = []
-        for n, (label, entry, camp_health, camp_damage, _reachable) in enumerate(row):
+        for n, (label, entry, camp_health, camp_damage, _r) in enumerate(row):
             advantage = damage / camp_health - camp_damage / health
-            if advantage < 0:
-                keyed.append((True, -advantage, n, label))
-            else:
-                keyed.append((False, -(entry * advantage), n, label))
-        keyed.sort()
-        return [item[3] for item in keyed]
+            key = (0, advantage) if advantage < 0 else (1, entry * advantage)
+            keyed.append((key, -n, label))
+        keyed.sort(reverse=True)
+        return [item[2] for item in keyed]
 
     def camp(self, label):
         """Statistics record of a camp node label."""

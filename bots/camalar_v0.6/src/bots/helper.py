@@ -57,6 +57,16 @@ _last_seen_emblems = {}
 OBSERVE_EVERY = 6      # rounds between two ally scans (stats only change when someone shops)
 ALLY_STALE = 12        # an ally seen this recently is not read again
 
+SAVE_WAIT_TURNS = 6         # turns to wait for a safe altar tile before using an unsafe one
+_wait_turns = 0
+_lethal_fn = None           # (me, rounds) -> bool, registered by camp_fight (avoids a circular import)
+_zone_fn = None             # () -> Bitboard of tiles a tribute walk should avoid
+
+
+def set_tribute_guards(lethal_fn, zone_fn):
+    global _lethal_fn, _zone_fn
+    _lethal_fn, _zone_fn = lethal_fn, zone_fn
+
 _seen_round = {}       # champion type -> round its stats were last read
 _next_scan = 0         # no ally scan before this round
 _observed_round = -1   # observe_allies() already ran this round
@@ -210,8 +220,9 @@ def is_saving():
 
 def cancel_saving():
     """Give up the walk to the altar (the champion has something more urgent to do)."""
-    global _saving
+    global _saving, _wait_turns
     _saving = False
+    _wait_turns = 0
 
 
 def save_gems(node, force=False):
@@ -230,7 +241,7 @@ def save_gems(node, force=False):
     Returns True when the champion is busy saving (the caller must skip the rest
     of its turn), False when it should carry on as usual.
     """
-    global _saving, _altar_zone
+    global _saving, _altar_zone, _wait_turns
 
     me = cambc.me()
     if me.is_submitting_gems():
@@ -262,7 +273,11 @@ def save_gems(node, force=False):
     altars = game_map.altars()
     pos = me.position()
     touching = _adjacent_altar(pos, altars)
-    if touching is not None:
+    risky = False
+    if touching is not None and _lethal_fn is not None:
+        risky = _lethal_fn(me, max(1, -(-gems // 10)) + 1)   # tribute ticks + the round it completes
+    if touching is not None and (not risky or _wait_turns >= SAVE_WAIT_TURNS):
+        _wait_turns = 0
         try:
             me.submit_gems(touching)
         except Exception as error:
@@ -278,6 +293,25 @@ def save_gems(node, force=False):
     if goals.is_empty():
         _saving = False
         return False
+
+    # Careful walk: prefer a path and an altar tile outside every awake monster / enemy reach.
+    zone = _zone_fn() if _zone_fn is not None else None
+    if zone is not None and not zone.is_empty():
+        avoid = zone.copy()
+        avoid.set(pos, False)                    # our own tile must stay walkable
+        safe_goals = goals & ~zone
+        if not safe_goals.is_empty():
+            field = fresh_field(pos, blocked | avoid, safe_goals)
+            step = field.next_move_from(pos)
+            if step is not None:
+                _wait_turns = 0
+                safe_move(me, step)
+                return True
+        if _wait_turns < SAVE_WAIT_TURNS:        # no safe way: let the threat pass (monsters go back to sleep)
+            _wait_turns += 1
+            return True
+        # waited long enough: fall through to the plain route
+
     field, reused = distance_field(pos, blocked, goals, key=("altar",))
     if reused:
         step = free_step(field, pos, blocked)

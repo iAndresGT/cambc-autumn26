@@ -271,6 +271,159 @@ def blocked_tiles(target):
     blocked.set(cambc.me().position(), False)
     return blocked
 
+# ---------------------------------------------------------------- threat zone
+
+STALL_TURNS = 5          # turns spent under fire / backing off before asking for a re-plan
+STANDOFF_TURNS = 4       # turns to stay out of an awake camp's reach after backing off
+NODE_STALE_DIST = 10     # self.node farther than this from us is stale: plan from where we are
+ENEMY_RECALL_PAD = 3     # START a recall only this far outside an enemy's attack range
+ENEMY_CANCEL_PAD = 2     # CANCEL a running recall when an enemy gets this close (smaller than the
+                         # start pad on purpose: no start/cancel flapping)
+AWAKE_ROUNDS = 3         # a group counts as awake this many rounds after the last damage seen
+                         # (engine: it sleeps after 2 quiet turns, +1 margin)
+
+_awake_until = {}        # group id -> last round the group counts as awake
+_camp_hp = {}            # camp spawn key -> last health seen
+_group_ids = {}          # camp spawn key -> group id (static, cached: building a group is costly)
+_camps_round = -1
+_last_hp = None
+
+
+def _gid(camp):
+    spawn = camp.spawn_position()
+    key = (spawn.x, spawn.y)
+    gid = _group_ids.get(key)
+    if gid is None:
+        gid = _group_ids[key] = int(camp.camp_group())
+    return key, gid
+
+
+def mark_awake(camp):
+    """We just hit this monster: its whole group is awake now."""
+    try:
+        _awake_until[_gid(camp)[1]] = cambc.round_number() + AWAKE_ROUNDS
+    except Exception:
+        pass
+
+
+def camp_awake(camp):
+    """True while the monster's group is awake. Unknown counts as awake (be careful)."""
+    try:
+        return _awake_until.get(_gid(camp)[1], -1) >= cambc.round_number()
+    except Exception:
+        return True
+
+
+def observe_camps(me):
+    """Once per round: a visible monster whose health dropped was hit, so its group is awake.
+
+    Also: if our own health dropped and no enemy champion is in sight, the monsters whose
+    range covers us are awake (covers damage we did not see being dealt).
+    """
+    global _camps_round, _last_hp
+    rnd = cambc.round_number()
+    if _camps_round == rnd:
+        return
+    _camps_round = rnd
+    camps = cambc.vision.camps()
+    for camp in camps:
+        try:
+            key, gid = _gid(camp)
+            hp = camp.health()
+            prev = _camp_hp.get(key)
+            if (prev is None and hp < camp.max_health()) or (prev is not None and hp < prev):
+                _awake_until[gid] = rnd + AWAKE_ROUNDS
+            _camp_hp[key] = hp
+        except Exception:
+            continue
+    hp = me.health()
+    if _last_hp is not None and hp < _last_hp and not enemy_champions():
+        pos = me.position()
+        for camp in camps:
+            try:
+                if camp.strength() > 0 and tiles_around(camp.position(), camp.attack_range()).is_set(pos):
+                    mark_awake(camp)
+            except Exception:
+                continue
+    _last_hp = hp
+
+
+def camp_danger_zone(pad=1):
+    """Tiles an AWAKE, damaging visible monster can hit (attack range + pad).
+
+    Sleeping monsters are ignored. Shared Bitboard (memoized per vision): copy() before mutating.
+    """
+    def build():
+        zone = cambc.Bitboard()
+        for camp in cambc.vision.camps():
+            try:
+                if camp.health() <= 0 or camp.strength() <= 0 or not camp_awake(camp):
+                    continue
+                zone |= tiles_around(camp.position(), camp.attack_range() + pad)
+            except Exception:
+                continue
+        return zone
+    return vmemo(("campzone", pad), build)
+
+
+def recall_threat_zone():
+    """Awake-monster danger + visible enemy champions' reach. A recall started here gets cancelled."""
+    def build():
+        zone = camp_danger_zone().copy()
+        for enemy in enemy_champions():
+            try:
+                if enemy.is_alive():
+                    zone |= tiles_around(enemy.position(), enemy.attack_range() + ENEMY_RECALL_PAD)
+            except Exception:
+                continue
+        return zone
+    return vmemo("threatzone", build)
+
+
+def go_safe(me):
+    """One step (walk, or dash for DASHERS) towards the nearest visible tile outside the
+    threat zone. True if the champion moved. False = already safe, cannot move or cornered."""
+    zone = recall_threat_zone()
+    if not zone.is_set(me.position()) or not me.can_move():
+        return False
+    blocked = walk_blocked(me)
+    goals = visible_tiles() & ~zone & ~blocked
+    if goals.is_empty():
+        return False
+    return step_towards(me, blocked, goals)
+
+TRIBUTE_ENEMY_REACH = 5   # enemy champions this close (Chebyshev) are assumed able to hit a tributing champion
+
+
+def incoming_damage(pos):
+    """Estimated damage per round at `pos`: awake monsters whose range covers it, plus
+    visible enemy champions within TRIBUTE_ENEMY_REACH. Sleeping monsters count for nothing."""
+    def build():
+        total = 0.0
+        for camp in cambc.vision.camps():
+            try:
+                if camp.health() <= 0 or camp.strength() <= 0 or not camp_awake(camp):
+                    continue
+                if camp.position().chebyshev_distance(pos) <= camp.attack_range():
+                    total += camp.strength()
+            except Exception:
+                continue
+        for enemy in enemy_champions():
+            try:
+                if enemy.is_alive() and enemy.position().chebyshev_distance(pos) <= TRIBUTE_ENEMY_REACH:
+                    total += helper._strength_of(enemy.champion_name(), enemy.strength(), enemy.focus())
+            except Exception:
+                continue
+        return total
+    return vmemo(("incoming", pos.x, pos.y), build)
+
+
+def tribute_lethal(me, rounds):
+    """True when the damage expected here over `rounds` rounds would kill the champion (and drop its gems)."""
+    return incoming_damage(me.position()) * rounds >= me.health()
+
+
+helper.set_tribute_guards(tribute_lethal, recall_threat_zone)
 
 def attack_goals(camp_pos, me):
     """Tiles around `camp_pos` from which this champion really sees (and can hit) it.
@@ -499,6 +652,7 @@ def _attack(me, camps):
     except Exception as error:
         log("attack failed", error)
         return False
+    mark_awake(camp)
     touch()
     return True
 
@@ -621,6 +775,7 @@ def _cast(me, camps, kind="any"):
                 if camp is None:
                     continue
                 if ability.use(camp.position() if ability.can_target_ground() else camp):
+                    mark_awake(camp)
                     touch()
                     return True
         except Exception as error:
@@ -688,6 +843,8 @@ class SquadState:
         self.capture_key = None       # (CAPTURE_ID, CAPTURER) as last observed
         self.capture_since = 0
         self.buy_retry_round = 0      # do not retry a failed purchase before this round
+        self.wait_turns = 0           # turns spent under fire / backing off from an awake camp
+        self.standoff_until = 0       # until this round: stay out of the awake camp's reach
 
     # ------------------------------------------------------------- turn start
 
@@ -696,8 +853,28 @@ class SquadState:
         global _retreating
         ensure_init()
         alive = me.is_alive()
+        if alive:
+            observe_camps(me)
         recalling = alive and me.is_recalling()
+        if recalling and self.recall_threatened(me):
+            try:
+                me.cancel_recall()
+                recalling = False
+                log("recall cancelled: threat at", me.position(), "health", me.health())
+            except Exception as error:
+                log("cancel_recall failed", error)
+        if alive and me.is_submitting_gems() and tribute_lethal(me, max(1, me.remaining_channel_time())):
+            try:
+                me.cancel_submit_gems()
+                helper.cancel_saving()
+                log("tribute cancelled: lethal threat at", me.position(), "health", me.health())
+            except Exception as error:
+                log("cancel_submit_gems failed", error)
+            else:
+                if not enemy_champions():       # monsters: step out of range now; enemies: hunt_turn decides
+                    go_safe(me)
         if not alive or recalling:
+            ...                                   # unchanged
             if not self.down:
                 self.go_down(dead=not alive)
             self.publish_sync()
@@ -774,6 +951,8 @@ class SquadState:
             self.rebase = False
             self.seen_seq = seq
         elif seq != self.seen_seq:
+            self.wait_turns = 0
+            self.standoff_until = 0
             changed = True
             self.seen_seq = seq
             self.synced = True
@@ -869,7 +1048,7 @@ class SquadState:
         if pending != NONE and camp_label(pending) is not None:
             excluded = excluded | {camp_label(pending)}
 
-        node = self.node
+        node = self.current_node(cambc.me())
         old_label = None
         if replan:
             # Drop the current camp (cooldown, NOT a kill) and pick the one closest to where the
@@ -939,6 +1118,11 @@ class SquadState:
             return
 
         self.idle_turns = 0
+        if cambc.round_number() < self.standoff_until:      # backed off from an awake camp
+            go_safe(me)
+            self.wait_turns += 1
+            self.check_stalled(me)
+            return
         arrived = self.arrived
         if not arrived:
             move_towards(target)
@@ -956,7 +1140,7 @@ class SquadState:
         at_home = game_map.spawn_region(Team.ALLY).is_set(me.position())
         if (self.idle_turns >= IDLE_RECALL_TURNS and not at_home
                 and MEM[CAPTURE_ID_BYTE] == NONE):
-            self.start_recall(me)
+            self.safe_recall(me)
 
     def step_off_capture(self, me):
         """Only the capturer stays on the spawn tiles (rewards are split among those present)."""
@@ -980,11 +1164,20 @@ class SquadState:
         if not is_cleared(target):
             _set_aggro_priority(me)
             if squad_ready(target):
+                self.wait_turns = 0
                 try:
                     _fight(me, target)
-                except Exception as error:  # never abort the turn for a stale camp / blocked step
+                except Exception as error:
                     log("fight failed", error)
-            # A hit that finishes the camp is handled now, same as finding it already dead.
+            elif self.under_fire(me, target):
+                # The squad is not fighting but an awake monster is hitting us: never just stand there.
+                self.standoff_until = cambc.round_number() + STANDOFF_TURNS
+                _set_flag(ARRIVED_BYTE, False)
+                self.arrived = False
+                go_safe(me)
+                self.wait_turns += 1
+                self.check_stalled(me)
+                return
             if not is_cleared(target):
                 return
 
@@ -1117,11 +1310,10 @@ class SquadState:
         camps = live_camps(target) if target is not None else []
         fraction = RETREAT_FRACTIONS.get(me.champion_name(), RETREAT_FRACTION)
         low = me.health() < fraction * me.max_health()
+        awake = any(camp_awake(c) for c in camps) or camp_danger_zone().is_set(me.position())
         if not _retreating:
-            if not (low and camps):
+            if not (low and awake):                     # was: low and camps (even sleeping ones)
                 return False
-            if self.on_capture_duty() and not self.hand_over_capture():
-                return False                    # nobody else could capture: stay
             _retreating = True
             set_away(True)                      # leaving: the team stops waiting for us
             log("retreating at health", me.health(), "/", me.max_health(), "round", cambc.round_number(),
@@ -1132,25 +1324,19 @@ class SquadState:
         _set_flag(ARRIVED_BYTE, False)          # not in position any more: re-evaluate the squad ratio
         self.arrived = False
 
-        danger = cambc.Bitboard()
-        for camp in camps:
-            try:
-                danger |= tiles_around(camp.position(), camp.attack_range() + 1)
-            except Exception:
-                continue
+        zone = recall_threat_zone()
         pos = me.position()
-        if not danger.is_set(pos):
-            # Out of reach. Damage cancels a recall, so only start it here.
-            if me.gem_count() > 0 and target is not None:
-                label = camp_label(MEM[TARGET_ID_BYTE])
-                if label is not None and helper.save_gems(label, force=True):
+        if not zone.is_set(pos):
+            # Out of reach of every monster / enemy. Damage cancels a recall, so only start it here.
+            if me.gem_count() > 0:
+                if helper.save_gems(self.tribute_node(me), force=True):
                     return True                 # a near altar: tribute before leaving
             self.start_recall(me)
             return True
 
         if me.can_move():
             blocked = blocked_tiles(target)
-            goals = visible_tiles() & ~danger & ~blocked
+            goals = visible_tiles() & ~zone & ~blocked
             if not goals.is_empty() and step_towards(me, blocked, goals):
                 return True
         return False                            # cornered: fight on
@@ -1227,7 +1413,59 @@ class SquadState:
                 continue
         for camp in cambc.vision.camps():
             try:
-                if camp.health() > 0 and camp.position().chebyshev_distance(pos) <= 3:
+                if camp.health() > 0 and camp_awake(camp) and camp.position().chebyshev_distance(pos) <= 3:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    # ----------------------------------------------------------------- safer recall
+
+    def safe_recall(self, me):
+        """Recall only from a tile nothing can hit. If the tile is unsafe, walk to a safe one
+        first. True = turn spent (recall started or moved); False = cornered, keep fighting."""
+        if not recall_threat_zone().is_set(me.position()):
+            return self.start_recall(me)
+        return go_safe(me)
+
+    def under_fire(self, me, target):
+        """An AWAKE monster of `target`'s group can hit this champion right now."""
+        pos = me.position()
+        for camp in live_camps(target):
+            try:
+                if (camp.strength() > 0 and camp_awake(camp)
+                        and tiles_around(camp.position(), camp.attack_range()).is_set(pos)):
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def check_stalled(self, me):
+        """Stuck backing off / under fire for too long: ask the leader to re-plan from where we are."""
+        if self.wait_turns >= STALL_TURNS:
+            self.wait_turns = 0
+            self.request_replan(me.position(), force=True)
+
+    def current_node(self, me):
+        """Node to plan from: the last cleared camp if we are still near it, else the node
+        nearest to where the champion really is."""
+        camps = _camps()
+        if camps is not None and self.node in camps[0]:
+            x, y = camps[1][camps[0].index(self.node)]
+            pos = me.position()
+            if max(abs(pos.x - x), abs(pos.y - y)) <= NODE_STALE_DIST:
+                return self.node
+        return self.tribute_node(me)
+    
+    def recall_threatened(self, me):
+        """A recall is running: True when something will probably interrupt it (damage or stun)."""
+        pos = me.position()
+        if camp_danger_zone(0).is_set(pos):          # an awake monster can hit us right now
+            return True
+        for enemy in enemy_champions():
+            try:
+                if (enemy.is_alive() and enemy.position().chebyshev_distance(pos)
+                        <= enemy.attack_range() + ENEMY_CANCEL_PAD):
                     return True
             except Exception:
                 continue

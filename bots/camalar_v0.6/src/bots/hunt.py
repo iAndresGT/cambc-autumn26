@@ -32,7 +32,7 @@ from bots.common import (
     MEM, touch, walk_blocked, dash_blocked, enemy_champions, ally_champions, terrain_blocked,
     visible_tiles,
 )
-from bots.camp_fight import step_towards, tiles_around, _excludes_walking, camp_position, REPLAN_FAR_DIST
+from bots.camp_fight import step_towards, tiles_around, _excludes_walking, camp_position, camp_danger_zone, REPLAN_FAR_DIST
 
 Team = cambc.Team
 CT = cambc.ChampionType
@@ -416,12 +416,15 @@ def _escape_from(me, epos):
     blocked = _blocked()
     field = _home_field()
     rally = _ally_positions(me)
+    camp_zone = camp_danger_zone()
 
     def score(tile):
         d = field.get(tile)
         d = 200 if d >= 65535 else d
         margin = min(p.chebyshev_distance(tile) for p in epos)
         s = 4 * min(margin, 6) - 0.7 * d
+        if camp_zone.is_set(tile):
+            s -= 12                         # never flee into an awake camp's reach
         if rally:
             s -= 0.5 * min(8, min(p.chebyshev_distance(tile) for p in rally))
         return s
@@ -495,7 +498,7 @@ def retreat_no_enemies(me, st):
 
     blocked = _blocked()
     dist = _home_field().get(me.position())
-    if dist >= RECALL_MIN_DIST and st.start_recall(me):
+    if dist >= RECALL_MIN_DIST and st.safe_recall(me):
         return True
     home = game_map.spawn_region(Team.ALLY) & ~blocked
     step_towards(me, blocked, home, key=("home",))  # close to home (or the recall failed): walk
