@@ -27,7 +27,7 @@ from cambc import game_map
 
 import bots.helper as helper
 from bots.common import (
-    ARRIVED_BYTE, TARGET_ID_BYTE, NONE, SQUAD, log, safe_move, _set_flag, _is_dead, near_enemy_base,
+    ARRIVED_BYTE, TARGET_ID_BYTE, CAPTURE_ID_BYTE, DEAD_BYTE, get_capturer, NONE, SQUAD, log, safe_move, _set_flag, _is_dead, near_enemy_base,
     is_away, set_away, away_mask, is_away_name, get_zone, set_zone, clear_zone, zone_decode,
     MEM, touch, walk_blocked, dash_blocked, enemy_champions, ally_champions, terrain_blocked,
     visible_tiles,
@@ -47,7 +47,7 @@ DANGER_PAD = 2           # tiles added to an enemy's attack range when building 
 
 JOIN_MIN_HEALTH = 0.5    # joiner must have at least this fraction of max health
 JOIN_MAX_GEMS = 30       # joiner must carry fewer gems (a death would give them away)
-JOIN_MAX_DIST = 14       # joiner must be within this Chebyshev distance of the zone centre
+JOIN_MAX_DIST = 18       # joiner must be within this Chebyshev distance of the zone centre
 JOIN_TIMEOUT = 15        # rounds: stop walking to the zone after this long
 JOIN_QUIET_TURNS = 2     # on arrival with no enemy for this many turns -> rejoin
 FIGHT_CHASE_TURNS = 3    # after losing sight of enemies, chase the last known position this long, then rejoin
@@ -67,11 +67,21 @@ MEMORY_RADIUS = 12
 RANGED_CHASE_TURNS = 1
 REJOIN_COOLDOWN = 6        # rounds after a rejoin during which maybe_join is ignored
 
+HELP_RADIUS = 16           # an unseen ally whose last known spot (or the target camp) is this close can still help
+ALLY_MEMORY = 40           # rounds an ally's last known spot is trusted
+GHOST_WEIGHT = 0.85        # unseen reinforcements count a bit less than allies standing next to us
+CALL_PATIENCE = 8          # rounds a kiting champion holds its call for help after losing sight of the enemy
+KITE_HOME_WEIGHT = 0.2     # kiting: flee towards allies, not towards the spawn
+RALLY_WEIGHT = 1.0
+
 _decision = None           # None | "fight" | "retreat"
 _decision_round = -99
 _enemy_mem = {}            # champion type -> (round seen, _U)
 _ally_mem = {}
 _no_join_until = 0
+_kite = False              # retreating TOWARDS allies with a help call published (not fleeing home)
+_decision_allies = 0       # allies counted when the current decision was taken
+_ally_pos = {}             # champion type -> (round, Vec2) last seen position of an ally
 
 _last_fight_round = -10  # last round we decided to fight (for hysteresis)
 
@@ -128,6 +138,7 @@ def _snap(chs, near=None, radius=0, skip=None):
         except Exception:        # left vision while being read
             continue
     return out
+
 
 _enemy_spawn = None
 
@@ -188,6 +199,70 @@ def nearby_allies(me):
     out = _remember(_ally_mem, fresh, pos, visible_tiles(), cambc.round_number())
     return [u for u in out if u.name == mine.name or not _is_dead(u.name)]
 
+class _Ghost:
+    """An ally we cannot see right now, built from the last stats we read."""
+    __slots__ = ("name", "dps", "hp", "pos", "gems")
+
+    def __init__(self, name, dps, hp, pos):
+        self.name, self.dps, self.hp, self.pos, self.gems = name, dps, hp, pos, 0
+
+
+def _note_allies():
+    """Remember where every visible ally stands (called once per turn)."""
+    rnd = cambc.round_number()
+    for ch in ally_champions():
+        try:
+            _ally_pos[ch.champion_name()] = (rnd, ch.position())
+        except Exception:
+            continue
+
+
+def reinforcements(me, allies):
+    """Squad members out of sight that can plausibly reach this fight: alive, not away
+    (hunting / recalling), not capturing, and last seen (or the camp they work on) within
+    HELP_RADIUS. Returned as _Ghost units weighted by GHOST_WEIGHT."""
+    rnd = cambc.round_number()
+    mine = me.champion_name()
+    here = {u.name for u in allies}
+    busy = away_mask() | MEM[DEAD_BYTE]
+    capturer = get_capturer() if MEM[CAPTURE_ID_BYTE] != NONE else NONE
+    tid = MEM[TARGET_ID_BYTE]
+    proxy = camp_position(tid) if tid != NONE else None
+    pos = me.position()
+    out = []
+    for i, name in enumerate(SQUAD):
+        if name == mine or name in here or i == capturer or busy & (1 << i):
+            continue
+        seen = helper._last_seen.get(name)
+        if seen is None:
+            continue
+        spot = _ally_pos.get(name)
+        where = spot[1] if spot is not None and rnd - spot[0] <= ALLY_MEMORY else proxy
+        if where is not None and where.chebyshev_distance(pos) > HELP_RADIUS:
+            continue
+        strength, focus, health = seen
+        out.append(_Ghost(name, GHOST_WEIGHT * helper._strength_of(name, strength, focus),
+                          GHOST_WEIGHT * helper._health_of(name, health, focus), where))
+    return out
+
+
+def _ghost_spots(me):
+    """Where unseen allies probably are: their last known spots, else the target camp."""
+    rnd = cambc.round_number()
+    mine = me.champion_name()
+    out = []
+    for name, (seen, p) in _ally_pos.items():
+        if name == mine or rnd - seen > ALLY_MEMORY or _is_dead(name) or is_away_name(name):
+            continue
+        out.append(p)
+    if not out:
+        tid = MEM[TARGET_ID_BYTE]
+        t = camp_position(tid) if tid != NONE else None
+        if t is not None:
+            out.append(t)
+    return out
+
+
 # ---------------------- decision
 
 def assess(me, enemies, allies):
@@ -207,9 +282,10 @@ def assess(me, enemies, allies):
 
 def decide(me, enemies, allies):
     """(fight?, ratio, required) with hysteresis. Replaces the old assess()."""
-    global _decision, _decision_round
+    global _decision, _decision_round, _decision_allies
     rnd = cambc.round_number()
     ratio, required, panic = assess(me, enemies, allies)
+    n_allies = len(allies)
     pos = me.position()
     hard_base = near_enemy_base(pos, BASE_HARD_RADIUS)
     start_ok = not near_enemy_base(pos, BASE_START_RADIUS)
@@ -222,7 +298,10 @@ def decide(me, enemies, allies):
         keep = ratio >= cont or (held < FIGHT_COMMIT and ratio >= 0.6)
         want = "fight" if keep else "retreat"
     elif _decision == "retreat":
-        ok = held >= RETREAT_COMMIT and ratio >= required * RETREAT_EXIT_MULT and start_ok
+        # An ally that showed up since we decided to retreat lifts the lock and the extra margin.
+        reinforced = n_allies > _decision_allies
+        mult = 1.0 if reinforced else RETREAT_EXIT_MULT
+        ok = (held >= RETREAT_COMMIT or reinforced) and ratio >= required * mult and start_ok
         want = "fight" if ok else "retreat"
     else:
         want = "fight" if (ratio >= required and start_ok) else "retreat"
@@ -230,6 +309,9 @@ def decide(me, enemies, allies):
     if want != _decision:
         log("DECIDE", want, "ratio %.2f req %.2f panic %s base %s" % (ratio, required, panic, hard_base))
         _decision, _decision_round = want, rnd
+        _decision_allies = n_allies
+    elif n_allies < _decision_allies:
+        _decision_allies = n_allies
     return want == "fight", ratio, required
 
 
@@ -412,9 +494,9 @@ def _home_field():
     return _home
 
 
-def _escape(me, enemies):
+def _escape(me, enemies, kite=False):
     """Run from the `enemies` units (see _escape_from)."""
-    return _escape_from(me, [u.pos for u in enemies])
+    return _escape_from(me, [u.pos for u in enemies], kite)
 
 def _ally_positions(me):
     pos = me.position()
@@ -428,7 +510,7 @@ def _ally_positions(me):
             continue
     return out
 
-def _escape_from(me, epos):
+def _escape_from(me, epos, kite=False):
     """Move to the tile (walk or dash) that is farthest from `epos` and closest to home.
 
     Returns True when it moved. False means no tile is better than staying (cornered).
@@ -437,17 +519,21 @@ def _escape_from(me, epos):
     blocked = _blocked()
     field = _home_field()
     rally = _ally_positions(me)
+    if kite and not rally:
+        rally = _ghost_spots(me)
+    home_w = KITE_HOME_WEIGHT if (kite and rally) else 0.7
+    rally_w, rally_cap = (RALLY_WEIGHT, 12) if kite else (0.5, 8)
     camp_zone = camp_danger_zone()
 
     def score(tile):
         d = field.get(tile)
         d = 200 if d >= 65535 else d
         margin = min(p.chebyshev_distance(tile) for p in epos)
-        s = 4 * min(margin, 6) - 0.7 * d
+        s = 4 * min(margin, 6) - home_w * d
         if camp_zone.is_set(tile):
             s -= 12                         # never flee into an awake camp's reach
         if rally:
-            s -= 0.5 * min(8, min(p.chebyshev_distance(tile) for p in rally))
+            s -= rally_w * min(rally_cap, min(p.chebyshev_distance(tile) for p in rally))
         return s
 
     best, best_score, best_dash = None, score(pos), None
@@ -493,12 +579,12 @@ def _at_spawn(me):
     return game_map.spawn_region(Team.ALLY).is_set(me.position())
 
 
-def retreat_turn(me, enemies, st, threats=None):
+def retreat_turn(me, enemies, st, threats=None, kite=False):
     if _at_spawn(me):
         return False
     threats = threats or enemies
     _stun_chaser(me, threats)
-    if _escape(me, threats):
+    if _escape(me, threats, kite):
         return True
     return False
 
@@ -536,10 +622,12 @@ def _centroid(units):
 def _reset_local_state():
     """The AWAY bit was cleared behind our back (death): forget everything."""
     global _mode, _published, _last_enemy_round, _last_enemy_pos, _zone_target, _join_round, _arrive_round, _decision
-    global _chased
+    global _chased, _kite, _decision_allies
     if _published:
         clear_zone()
     _chased = False
+    _kite = False
+    _decision_allies = 0
     _mode = None
     _published = False
     _last_enemy_round = -99
@@ -580,6 +668,19 @@ def publish_zone(enemies):
     _published = True
 
 
+def publish_call(me):
+    """Help call: the zone is OUR position, so helpers converge on us while we fall back."""
+    global _published
+    set_zone(me.position())
+    _published = True
+
+
+def on_dead():
+    """A dead champion must not leave a stale call / AWAY state behind (it would lure allies)."""
+    if _mode is not None or _published or _kite:
+        _reset_local_state()
+
+
 def unpublish_zone():
     global _published
     if _published:
@@ -589,7 +690,7 @@ def unpublish_zone():
 
 def rejoin(me, st):
     """Back to the camp team: "I'm back, wait for me"."""
-    global _mode, _zone_target, _arrive_round, _chased, _no_join_until
+    global _mode, _zone_target, _arrive_round, _chased, _no_join_until, _kite
     _no_join_until = cambc.round_number() + REJOIN_COOLDOWN
     set_away(False)
     if _chased:
@@ -599,6 +700,7 @@ def rejoin(me, st):
         far = target is not None and target.chebyshev_distance(me.position()) > REPLAN_FAR_DIST
         st.request_replan(me.position(), force=far)
     _chased = False
+    _kite = False
     _mode = None
     _zone_target = None
     _arrive_round = None
@@ -627,10 +729,8 @@ def maybe_join(me, st):
     zone = get_zone()
     if zone == 0:
         return False
-    partner = _partner(me)
-    partner_away = partner is not None and is_away_name(partner)
-    if not partner_away and not visible_away_allies(me):
-        return False
+    # A published zone (kept alive only by a living, away champion) is the call: no need to
+    # have the caller in vision, otherwise helpers farther than 8 tiles never come.
     if st.on_capture_duty():
         return False
     if me.health() < JOIN_MIN_HEALTH * me.max_health() or me.gem_count() > JOIN_MAX_GEMS:
@@ -663,7 +763,7 @@ def _walk_near(me, centre, radius, fallback_radius):
 
 def away_turn(me, st):
     """No enemy in sight and this champion is away. True = turn spent."""
-    global _mode, _zone_target, _arrive_round, _chased
+    global _mode, _zone_target, _arrive_round, _chased, _kite
     rnd = cambc.round_number()
 
     if _mode in ("fight", "join"):
@@ -713,6 +813,15 @@ def away_turn(me, st):
             if me.health() >= me.max_health():
                 rejoin(me, st)
             return False
+        if _kite:
+            healthy = me.health() >= REJOIN_HEALTH * me.max_health()
+            if healthy and rnd - _last_enemy_round <= CALL_PATIENCE:
+                return True                 # hold the call: helpers are on their way
+            if healthy:
+                rejoin(me, st)              # nobody came back to fight: carry on with the camps
+                return False
+            _kite = False
+            unpublish_zone()
         return retreat_no_enemies(me, st)
 
     # _mode is None: camp_fight set AWAY (recall / camp retreat). Its own logic keeps running.
@@ -726,7 +835,7 @@ def away_turn(me, st):
 def hunt_turn(me, st):
     """Fight, flee, join a hunt or come back. True = turn spent (skip the rest of the turn)."""
     global _mode, _last_fight_round, _last_enemy_round, _last_enemy_pos, _arrive_round, _away_round
-    global _decision
+    global _decision, _kite
     rnd = cambc.round_number()
 
     # A. housekeeping
@@ -742,6 +851,7 @@ def hunt_turn(me, st):
     except Exception:
         pass
 
+    _note_allies()
     seen = all_visible_enemies()                     # one snapshot pass per turn
     pos = me.position()
     enemies = [u for u in seen if u.pos.chebyshev_distance(pos) <= ENGAGE_RADIUS]
@@ -761,7 +871,8 @@ def hunt_turn(me, st):
 
         st.request_replan(_last_enemy_pos)
 
-        fight, ratio, required = decide(me, assessed, nearby_allies(me))
+        allies = nearby_allies(me)
+        fight, ratio, required = decide(me, assessed, allies)
         if not is_away() and not leave_team(me, st):
             _set_flag(ARRIVED_BYTE, False)
             helper.cancel_saving()
@@ -772,15 +883,30 @@ def hunt_turn(me, st):
             _away_round = rnd
         if fight:
             _mode = "fight"
+            _kite = False
             _last_fight_round = rnd
             helper.cancel_saving()
             publish_zone(enemies)
             fight_turn(me, enemies)
             return True
 
-        unpublish_zone()
+        # Not strong enough with what we SEE. If unseen squad mates could still reach us and
+        # would tip the fight, fall back TOWARDS them and call them, instead of running home.
+        kite, ratio2 = False, ratio
+        ghosts = reinforcements(me, allies)
+        if ghosts:
+            ratio2, _req, panic2 = assess(me, assessed, allies + ghosts)
+            kite = ratio2 >= required and not panic2
         _mode = "retreat"
-        if retreat_turn(me, enemies, st, seen):
+        if kite:
+            if not _kite:
+                log("KITE towards allies: ratio %.2f -> %.2f with %d unseen" % (ratio, ratio2, len(ghosts)))
+            _kite = True
+            publish_call(me)
+        else:
+            _kite = False
+            unpublish_zone()
+        if retreat_turn(me, enemies, st, seen, kite=kite):
             return True
         # At spawn: heal, shop and shoot from here. Cornered elsewhere: sell our life dearly.
         fight_turn(me, enemies, hold=_at_spawn(me))

@@ -32,7 +32,11 @@ from drafting import lookup_codec
 CT = cambc.ChampionType
 Team = cambc.Team
 
-START_FIGHT_THRESHOLD = 0.0  # damage / camp_health - camp_damage / health >= this to start fight
+START_RATIO = 1.0             # (damage*health)/(camp_damage*camp_health) to START a fight (same as the old 'value >= 0')
+AWAKE_RATIO = 0.7             # bar once the camp is awake: backing off then costs more than fighting on
+WAIT_RELAX_PER_TURN = 0.02    # the start bar drops this much per round spent waiting for the rest of the squad
+WAIT_MIN_RATIO = 0.75         # ...but never below this
+WAIT_REPLAN_TURNS = 30        # waiting this long without being able to start: ask the leader for another camp
 RETREAT_FRACTION = 0.3        # retreat when health < this * max_health and a camp is awake
 # Cassi and Issac die together: retreat earlier so one cannot be killed while the other looks healthy.
 RETREAT_FRACTIONS = {CT.CASSI: 0.5, CT.ISSAC: 0.5}
@@ -491,16 +495,42 @@ def leader_index():
     return NONE
 
 
-def squad_ready(target):
-    """True when the champions ready next to `target` can start the fight.
+_wait_since = {}        # target key -> (first round the ready champions could not start, plan seq)
 
-    Everyone alive being in position always starts the fight (when at least two
-    are alive). Otherwise the damage / health of only the ready champions is
-    recalculated and compared against the camp, like camp_scores(): start when
-        damage / camp_health - camp_damage / health >= threshold.
-    Once started, the fight is not interrupted if the value later drops.
+
+def _camp_now(target, stats, key):
+    """(health, damage, awake) of the group to compare against.
+
+    Once the camp is awake (or the fight is on) the monsters still ALIVE are used, so a
+    half-dead camp is not judged as if it were full health. Before that: design stats.
+    """
+    camps = live_camps(target)
+    hp = dmg = 0.0
+    awake = False
+    for camp in camps:
+        try:
+            strength = camp.strength()
+            hp += camp.health() * (1.0 if strength > 0 else 0.9)   # gem clusters weigh 0.9, as in the draft
+            dmg += strength
+            awake = awake or camp_awake(camp)
+        except Exception:
+            continue
+    if camps and (awake or key in _engaged):
+        return max(hp, 1.0), dmg, awake
+    return stats["health"], stats["damage"], awake
+
+
+def squad_ready(target):
+    """True when the champions ready next to `target` can start (or keep) the fight.
+
+    Everyone alive being in position always starts it (when at least two are alive).
+    Otherwise power ratio = (damage * health) / (camp_damage * camp_health) of the ready
+    champions (own current health, camp's CURRENT health once awake) must reach a bar:
+      * asleep camp: START_RATIO, relaxed by WAIT_RELAX_PER_TURN per round of waiting (to WAIT_MIN_RATIO),
+      * awake camp:  AWAKE_RATIO (backing off from an awake camp gains nothing).
     """
     key = (target.x, target.y)
+    now = cambc.round_number()
     full = full_mask()
     arrived = MEM[ARRIVED_BYTE] & full
     dead = MEM[DEAD_BYTE] & full
@@ -510,7 +540,7 @@ def squad_ready(target):
     if key in _engaged:
         if _engaged_absent.get(key, absent) == absent:
             return True
-        _engaged.discard(key)           # someone left / came back: judge again
+        _engaged.discard(key)           # someone left / came back: judge again (with live numbers)
 
     alive_count = bin(full & ~absent).count("1")
     if away == 0 and (arrived | dead) == full and alive_count >= 2:
@@ -525,9 +555,21 @@ def squad_ready(target):
 
     names = [name for i, name in enumerate(SQUAD) if ready & (1 << i)]
     damage, health = helper.damage_and_health(names)
-    value = damage / stats["health"] - stats["damage"] / max(health, 1)
-    threshold = START_FIGHT_THRESHOLD if alive_count >= 2 else 0.0  # lone survivor: just don't lose
-    if value < threshold:
+    me = cambc.me()
+    if me.champion_name() in names:
+        health = max(health - (me.max_health() - me.health()), 1.0)
+    camp_hp, camp_dmg, awake = _camp_now(target, stats, key)
+    ratio = (damage * health) / max(camp_dmg * camp_hp, 1e-6)
+
+    if awake:
+        bar = AWAKE_RATIO
+    else:
+        seq = get_plan_seq()
+        entry = _wait_since.get(key)
+        if entry is None or entry[1] != seq:
+            entry = _wait_since[key] = (now, seq)
+        bar = max(WAIT_MIN_RATIO, START_RATIO - WAIT_RELAX_PER_TURN * (now - entry[0]))
+    if ratio < bar:
         return False
     _engaged.add(key)
     _engaged_absent[key] = absent
@@ -863,6 +905,7 @@ class SquadState:
         self.buy_retry_round = 0      # do not retry a failed purchase before this round
         self.wait_turns = 0           # turns spent under fire / backing off from an awake camp
         self.standoff_until = 0       # until this round: stay out of the awake camp's reach
+        self.ready_wait = 0           # rounds spent in position, unable to start, waiting for the rest
 
     # ------------------------------------------------------------- turn start
 
@@ -970,6 +1013,7 @@ class SquadState:
             self.seen_seq = seq
         elif seq != self.seen_seq:
             self.wait_turns = 0
+            self.ready_wait = 0
             self.standoff_until = 0
             changed = True
             self.seen_seq = seq
@@ -1206,6 +1250,7 @@ class SquadState:
             _set_aggro_priority(me)
             if squad_ready(target):
                 self.wait_turns = 0
+                self.ready_wait = 0
                 try:
                     _fight(me, target)
                 except Exception as error:
@@ -1219,6 +1264,13 @@ class SquadState:
                 self.wait_turns += 1
                 self.check_stalled(me)
                 return
+            else:
+                # In position, camp asleep, squad not strong enough yet: wait, but not forever.
+                self.ready_wait += 1
+                if self.ready_wait >= WAIT_REPLAN_TURNS:
+                    self.ready_wait = 0
+                    log("waited too long for the squad at", camp_label(tid))
+                    self.request_replan(me.position(), force=True)
             if not is_cleared(target):
                 return
 

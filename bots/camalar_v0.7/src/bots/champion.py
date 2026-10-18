@@ -49,6 +49,8 @@ class ChampionBot:
         if name not in SQUAD or name not in BUILDS:
             return                              # a champion outside the roster idles
         report_dead(not me.is_alive())
+        if not me.is_alive():
+            hunt.on_dead()                      # no stale help call / AWAY state from a corpse
         helper.observe_allies()
         st = self.squad
         st.begin_turn(me)
