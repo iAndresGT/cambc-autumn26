@@ -47,7 +47,7 @@ REPLAN_REQUEST_BIT = 0x80   # someone asks the leader to drop TARGET_ID and pick
 REPLANNED_BIT = 0x40        # the last TARGET_ID change was a re-plan: the old camp was NOT killed
 
 # Champions do not start / continue a fight, and camps are re-planned, this close to the enemy spawn.
-ENEMY_BASE_RADIUS = 16      # Chebyshev distance to the enemy spawn region
+ENEMY_BASE_RADIUS = 8      # Chebyshev distance to the enemy spawn region
 
 NONE = 255           # "no value" marker for TARGET_ID / CAPTURE_ID / CAPTURER
 

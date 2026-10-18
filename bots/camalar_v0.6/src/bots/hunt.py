@@ -129,14 +129,35 @@ def _snap(chs, near=None, radius=0, skip=None):
             continue
     return out
 
+_enemy_spawn = None
+
+
+def _off_enemy_spawn(chs):
+    """Enemy champions that are NOT standing on their own spawn tiles.
+
+    Enemies on their spawn heal to full every turn and can shop, so we never
+    fight them there (typical when the two spawns are next to each other).
+    """
+    global _enemy_spawn
+    if _enemy_spawn is None:
+        _enemy_spawn = game_map.spawn_region(Team.ENEMY)   # static
+    out = []
+    for ch in chs:
+        try:
+            if not _enemy_spawn.is_set(ch.position()):
+                out.append(ch)
+        except Exception:        # left vision while being read
+            continue
+    return out
+
 
 def visible_enemies(me):
-    return _snap(enemy_champions(), me.position(), ENGAGE_RADIUS)
+    return _snap(_off_enemy_spawn(enemy_champions()), me.position(), ENGAGE_RADIUS)
 
 
 def all_visible_enemies():
-    """Every enemy champion in vision (a bit farther than ENGAGE_RADIUS)."""
-    return _snap(enemy_champions())
+    """Every enemy champion in vision (a bit farther than ENGAGE_RADIUS), spawn campers excluded."""
+    return _snap(_off_enemy_spawn(enemy_champions()))
 
 
 def _remember(store, fresh, pos, vis, rnd):

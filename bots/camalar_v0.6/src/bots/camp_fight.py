@@ -617,11 +617,25 @@ def _reward_available(target):
         return True   # unknown: better to try than to leave the loot
 
 
-def clear_capture(capture_id):
-    """Forget the pending capture (done, abandoned or timed out)."""
-    MEM[CAPTURE_ID_BYTE] = NONE
-    set_capturer(NONE)
+def clear_capture(capture_id, shared=True):
+    """Forget the pending capture (done, abandoned or timed out).
+
+    shared=False: only the per-champion extra capture (see CampFight.local_capture) ends;
+    the shared CAPTURE_ID / CAPTURER slot belongs to someone else and stays untouched.
+    """
     target = camp_position(capture_id)
+    if capture_id != NONE and target is not None:
+        try:
+            import sys
+            caller = sys._getframe(1).f_code.co_name
+        except Exception:
+            caller = "?"
+        log("clear_capture", camp_label(capture_id), "by", caller, "shared" if shared else "local",
+            "gained", bool(_capture_gained.get((target.x, target.y))),
+            "reward_available", _reward_available(target))
+    if shared:
+        MEM[CAPTURE_ID_BYTE] = NONE
+        set_capturer(NONE)
     if target is not None:
         key = (target.x, target.y)
         _capture_baseline.pop(key, None)
@@ -842,6 +856,10 @@ class SquadState:
         self.milestones_start = 0
         self.capture_key = None       # (CAPTURE_ID, CAPTURER) as last observed
         self.capture_since = 0
+        # Second capture slot. Shared memory is full (8 bytes), so a kill declared while the
+        # shared slot is busy is captured by the champion that declared it, tracked only here.
+        self.local_capture = NONE     # camp index this champion captures on its own
+        self.local_since = 0
         self.buy_retry_round = 0      # do not retry a failed purchase before this round
         self.wait_turns = 0           # turns spent under fire / backing off from an awake camp
         self.standoff_until = 0       # until this round: stay out of the awake camp's reach
@@ -984,6 +1002,14 @@ class SquadState:
     def check_capture_roles(self):
         """Every bot, every turn: keep CAPTURER alive (bug 2) and drop captures that never end."""
         mem = MEM
+        if self.local_capture != NONE:
+            if camp_position(self.local_capture) is None:
+                clear_capture(self.local_capture, shared=False)
+                self.local_capture = NONE
+            elif cambc.round_number() - self.local_since > CAPTURE_TIMEOUT:
+                log("local capture timed out", camp_label(self.local_capture), "round", cambc.round_number())
+                clear_capture(self.local_capture, shared=False)
+                self.local_capture = NONE
         cid = mem[CAPTURE_ID_BYTE]
         if cid == NONE:
             self.capture_key = None
@@ -1007,9 +1033,10 @@ class SquadState:
 
     def track_capture(self, me):
         """Capturer on a spawn tile: remember the bag at arrival and whether a reward came in."""
-        if not self.on_capture_duty():
+        cid = self.my_capture()[0]
+        if cid == NONE:
             return
-        target = camp_position(MEM[CAPTURE_ID_BYTE])
+        target = camp_position(cid)
         if target is None:
             return
         if not camp_group(target).spawn_tiles().is_set(me.position()):
@@ -1020,9 +1047,17 @@ class SquadState:
         if gold > base[0] or gems > base[1]:
             _capture_gained[key] = True
 
+    def my_capture(self):
+        """(camp index, shared) this champion has to capture now, or (NONE, True)."""
+        cid = MEM[CAPTURE_ID_BYTE]
+        if cid != NONE and get_capturer() == my_index():
+            return cid, True
+        if self.local_capture != NONE:
+            return self.local_capture, False
+        return NONE, True
+
     def on_capture_duty(self):
-        mem = MEM
-        return mem[CAPTURE_ID_BYTE] != NONE and get_capturer() == my_index()
+        return self.my_capture()[0] != NONE
 
     # ---------------------------------------------------------------- leader
 
@@ -1054,6 +1089,12 @@ class SquadState:
             # Drop the current camp (cooldown, NOT a kill) and pick the one closest to where the
             # leader stands, never within ENEMY_BASE_RADIUS of the enemy spawn.
             old_label = camp_label(mem[TARGET_ID_BYTE])
+            try:
+                old_pos = camp_position(mem[TARGET_ID_BYTE])
+                if old_pos is not None and _reward_available(old_pos):
+                    log("REPLAN with reward available", old_label)
+            except Exception:
+                pass
             excluded = excluded | camps_near_enemy_base() | ({old_label} if old_label else set())
             node = self.tribute_node(cambc.me())
         base = camps_near_enemy_base()
@@ -1205,12 +1246,36 @@ class SquadState:
                 if capturer != NONE:
                     mem[CAPTURE_ID_BYTE] = tid
                     set_capturer(capturer)
+                else:
+                    log("LOOT DROPPED no capturer", camp_label(tid), "attackers", attackers)
+            elif mem[CAPTURE_ID_BYTE] != NONE:
+                # Shared slot busy: this champion captures the new camp on its own (second slot).
+                if (_reward_available(target) and self.local_capture == NONE
+                        and get_capturer() != my_index()):
+                    self.local_capture = tid
+                    self.local_since = cambc.round_number()
+                    log("local capture", camp_label(tid), "while pending", camp_label(mem[CAPTURE_ID_BYTE]))
+                else:
+                    log("LOOT DROPPED busy slot", camp_label(tid), "pending", camp_label(mem[CAPTURE_ID_BYTE]),
+                        "age", cambc.round_number() - self.capture_since, "local", camp_label(self.local_capture),
+                        "reward_available", _reward_available(target))
+            else:
+                try:
+                    state = type(camp_group(target).state()).__name__
+                except Exception:
+                    state = "?"
+                log("LOOT DROPPED state", camp_label(tid), state)
             mem[TARGET_ID_BYTE] = NONE
             mem[ARRIVED_BYTE] = 0
             self.arrived = False
             log("cleared", camp_label(tid), "capturer", get_capturer())
             self.observe_plan()
             self.leader_pick()
+        else:
+            # TARGET_ID no longer ours (replan / someone else declared first): nothing queued.
+            if mem[CAPTURE_ID_BYTE] != tid and _reward_available(target):
+                log("LOOT DROPPED target changed", camp_label(tid), "now", camp_label(mem[TARGET_ID_BYTE]),
+                    "pending", camp_label(mem[CAPTURE_ID_BYTE]))
         if self.on_capture_duty():
             self.capture_step(me)
         else:
@@ -1218,13 +1283,19 @@ class SquadState:
 
     # --------------------------------------------------------------- capturing
 
+    def end_capture(self, cid, shared):
+        clear_capture(cid, shared)
+        if not shared:
+            self.local_capture = NONE
+
     def capture_step(self, me):
-        """Capturer: stand on a spawn tile of CAPTURE_ID until the reward is verified."""
-        mem = MEM
-        cid = mem[CAPTURE_ID_BYTE]
+        """Capturer: stand on a spawn tile of the camp (CAPTURE_ID, or the local one) until the reward is verified."""
+        cid, shared = self.my_capture()
+        if cid == NONE:
+            return
         target = camp_position(cid)
         if target is None:
-            clear_capture(cid)
+            self.end_capture(cid, shared)
             return
         key = (target.x, target.y)
         group = camp_group(target)
@@ -1237,7 +1308,7 @@ class SquadState:
             gone = bool(live_camps(target))
         if gone:
             log("capture abandoned", camp_label(cid))
-            clear_capture(cid)
+            self.end_capture(cid, shared)
             return
 
         if not on_spawn:
@@ -1255,14 +1326,14 @@ class SquadState:
             return                              # still counting down: keep standing here
 
         if _capture_gained.get(key):            # the reward really arrived: it was our capture
-            log("captured", camp_label(cid))
+            log("captured", camp_label(cid), "(local)" if not shared else "")
             on_capture_complete(me, target, self.gold_start, self.milestones_start)
-            clear_capture(cid)
+            self.end_capture(cid, shared)
         else:
             first = _respawn_seen.setdefault(key, cambc.round_number())
             if cambc.round_number() >= first + RESPAWN_GRACE:
                 log("not our capture", camp_label(cid))   # enemy took it / on its timer: no side effects
-                clear_capture(cid)
+                self.end_capture(cid, shared)
 
     def break_contest(self, me, group):
         """An enemy champion on the spawn tiles resets the capture timer: hit it while we wait."""
@@ -1290,6 +1361,12 @@ class SquadState:
     def hand_over_capture(self):
         """A champion that must leave gives the capturer role to someone else. False if nobody can."""
         mem = MEM
+        if self.local_capture != NONE:          # nobody else knows about it: give it up
+            log("local capture given up", camp_label(self.local_capture))
+            clear_capture(self.local_capture, shared=False)
+            self.local_capture = NONE
+        if mem[CAPTURE_ID_BYTE] == NONE or get_capturer() != my_index():
+            return True
         target = camp_position(mem[CAPTURE_ID_BYTE])
         if target is None:
             return True
