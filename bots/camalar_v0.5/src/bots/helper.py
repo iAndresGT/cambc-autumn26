@@ -31,7 +31,7 @@ HEALTH_MULTIPLIERS = {
     CT.VESPER_VALE: 0.4,
     CT.PRISM: 0.4,       
     CT.STELLAR: 0.4,     
-    CT.VENDETTA: 0.7,
+    CT.VENDETTA: 0.8,
     CT.MARCELLA: 0.4,
     CT.TAVI: 0.3,
 }

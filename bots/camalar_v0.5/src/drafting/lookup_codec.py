@@ -51,7 +51,7 @@ is moved as raw bytes and the decoder computes matrix entries only on demand.
 
 import math
 import struct
-from bots.common import log
+#from bots.common import log
 
 MAGIC = b"LT"
 VERSION = 4
@@ -399,22 +399,18 @@ class LookupTables:
         if row is None:
             row = self._rows[i] = self._build_row(i)
         best = None
-        best_neg = True
         best_key = 0.0
         for label, entry, camp_health, camp_damage, reachable in row:
             if not reachable or label in excluded:
                 continue
-            score = entry * (damage / camp_health - camp_damage / health)
-            if score < 0:
-                neg, key = True, score          # negatives: ascending
+            advantage = damage / camp_health - camp_damage / health
+            if advantage < 0:
+                key = -advantage    # nearest to 0; the lookup entry is ignored
             else:
-                neg, key = False, -score        # positives first: descending
-            if best is None or neg < best_neg or (neg == best_neg and key < best_key):
-                best, best_neg, best_key = label, neg, key
-                bscore = score
-                bentry = entry
+                key = entry * advantage
+            if best is None or best_key < key:
+                best, best_key = label, key
 
-        log("[La mejor puntuación: ]", bscore, "with entry = ", bentry)
         return best
 
     def _build_row(self, i):
@@ -481,11 +477,25 @@ class LookupTables:
         return {label: altar_score(gems, threshold, dist, health, max_health, danger)}
 
     def best_camps_from(self, src, damage, health):
-        """Camp labels from src ordered by descending camp_scores()."""
-        scores = self.camp_scores(src, damage, health)
-        # Ordenar de mayor a menor los positivos y de menor a mayor los negativos
-        # (keys precomputed, the position keeps the order stable on ties)
-        keyed = [(s < 0, -s if s >= 0 else s, n, k) for n, (k, s) in enumerate(scores.items())]
+        """Camp labels from src.
+
+        A non-negative fight term (damage / camp_health - camp_damage / health)
+        beats every negative one, ordered by the full score entry * fight term,
+        highest first. A negative fight term ignores the lookup entry and the
+        one closest to 0 comes first.
+        """
+        i = self._index[src]
+        health = max(health, 1)
+        row = self._rows.get(i)
+        if row is None:
+            row = self._rows[i] = self._build_row(i)
+        keyed = []
+        for n, (label, entry, camp_health, camp_damage, _reachable) in enumerate(row):
+            advantage = damage / camp_health - camp_damage / health
+            if advantage < 0:
+                keyed.append((True, -advantage, n, label))
+            else:
+                keyed.append((False, -(entry * advantage), n, label))
         keyed.sort()
         return [item[3] for item in keyed]
 
