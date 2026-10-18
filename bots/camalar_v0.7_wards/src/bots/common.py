@@ -337,6 +337,17 @@ def near_enemy_base(pos, radius=ENEMY_BASE_RADIUS):
     return near
 
 
+_spawn_tiles = {}       # team -> list of spawn Vec2 (static)
+
+
+def spawn_distance(pos, team):
+    """Chebyshev distance from `pos` to the nearest spawn tile of `team`."""
+    tiles = _spawn_tiles.get(team)
+    if tiles is None:
+        tiles = _spawn_tiles[team] = game_map.spawn_region(team).positions()
+    return min(pos.chebyshev_distance(t) for t in tiles)
+
+
 # ------------------------------------------------- packed CAPTURER / PLAN_SEQ byte
 
 def get_capturer():

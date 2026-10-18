@@ -17,7 +17,6 @@ import bots.hunt as hunt          # no import cycle: hunt imports camp_fight/hel
 import _cambc as _bc
 
 Team = cambc.Team
-
 _bushes = None   # cached once per match (map never changes)
 
 
@@ -171,4 +170,4 @@ class ChampionBot:
 
         # Ward: always place on the current tile if it's a bush and cooldown ready.
         # Called after movement so the ward lands on the tile we just moved to.
-        try_place_bush_ward(me)
+        try_place_bush_ward(me)

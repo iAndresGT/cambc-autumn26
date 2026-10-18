@@ -93,7 +93,7 @@ BUILDS = {
             HOME_HP,          # 6. Home: quick recall
             BRUISER_HP,       # 7. Bruiser
         ],
-        "repeat": DURABILITY_HP,
+        "repeat": POWER_HP,
         "field": False,
     },
 

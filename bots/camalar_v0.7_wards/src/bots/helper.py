@@ -137,7 +137,7 @@ def _health_of(name, health, focus) -> float:
     return health + HEALTH_MULTIPLIERS.get(name, 0.0) * focus / 8
 
 
-def damage_and_health(only=None, include_away=False):
+def damage_and_health(only=None, include_away=False, live=None):
     """Total (damage, health) of the allied squad, including this champion.
 
     Uses live stats for allies in vision (and refreshes their snapshot), and
@@ -147,6 +147,8 @@ def damage_and_health(only=None, include_away=False):
 
     only: optional iterable of ChampionType; when given, only those champions
     are counted (e.g. the ones ready to fight).
+    live: optional {champion type: current health} for the allies in sight; it replaces
+    their max health, so a wounded champion weighs what it really has left.
     """
     observe_allies()
 
@@ -164,6 +166,8 @@ def damage_and_health(only=None, include_away=False):
         if seen is None:
             continue
         strength, focus, health = seen
+        if live is not None and name in live:
+            health = min(health, live[name])        # current health of an ally we can see right now
         t_dmg += _strength_of(name, strength, focus)
         t_hth += _health_of(name, health, focus)
 

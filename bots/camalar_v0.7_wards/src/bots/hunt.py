@@ -34,7 +34,7 @@ import bots.helper as helper
 from bots.common import (
     ARRIVED_BYTE, TARGET_ID_BYTE, CAPTURE_ID_BYTE, DEAD_BYTE, get_capturer, NONE, SQUAD, log, safe_move, _set_flag, _is_dead, near_enemy_base,
     is_away, set_away, away_mask, is_away_name, get_zone, set_zone, clear_zone, zone_decode,
-    MEM, touch, walk_blocked, dash_blocked, enemy_champions, ally_champions, terrain_blocked,
+    MEM, touch, walk_blocked, dash_blocked, enemy_champions, ally_champions, terrain_blocked, spawn_distance,
     visible_tiles,
 )
 from bots.camp_fight import step_towards, tiles_around, _excludes_walking, camp_position, camp_danger_zone, REPLAN_FAR_DIST
@@ -44,8 +44,8 @@ CT = cambc.ChampionType
 
 ENGAGE_RADIUS = 7        # enemies farther than this are ignored for the fight / retreat decision
 ALLY_RADIUS = 10          # allies farther than this from us are not counted as helping
-BASE_RATIO = 1.25        # power ratio needed to START a fight
-CONTINUE_RATIO = 0.9     # power ratio needed to KEEP fighting
+BASE_RATIO = 0.8        # power ratio needed to START a fight
+CONTINUE_RATIO = 0.6     # power ratio needed to KEEP fighting
 PANIC_HEALTH = 0.25      # own health fraction that forces a retreat
 PANIC_FRACTIONS = {CT.CASSI: 0.5, CT.ISSAC: 0.5}   # they die together: retreat earlier
 DANGER_PAD = 2           # tiles added to an enemy's attack range when building its danger zone
@@ -57,6 +57,7 @@ JOIN_TIMEOUT = 15        # rounds: stop walking to the zone after this long
 JOIN_QUIET_TURNS = 2     # on arrival with no enemy for this many turns -> rejoin
 FIGHT_CHASE_TURNS = 3    # after losing sight of enemies, chase the last known position this long, then rejoin
 REJOIN_HEALTH = 0.5      # below this, go heal (retreat mode) instead of rejoining
+RETREAT_REJOIN_HEALTH = 0.6   # a retreating champion at least this healthy rejoins the camp team once the enemy is gone
 RETREAT_QUIET_TURNS = 2  # no enemy seen for this many turns -> recall (or walk home if close)
 RECALL_MIN_DIST = 5      # if spawn is closer than this (path distance), walk instead of recalling
 PARTNER_GRACE = 3        # Cassi / Issac: rounds away before the partner being back makes us rejoin
@@ -64,16 +65,19 @@ PARTNER_GRACE = 3        # Cassi / Issac: rounds away before the partner being b
 FIGHT_COMMIT = 3           # rounds a "fight" decision is held
 RETREAT_COMMIT = 4         # rounds a "retreat" decision is held
 RETREAT_EXIT_MULT = 1.25   # leaving retreat needs ratio >= required * this
-BASE_HARD_RADIUS = 8       # never fight this close to their spawn
-BASE_START_RADIUS = 16     # never START a fight this close (continuing is allowed)
+BASE_HARD_RADIUS = 8       # do not fight this close to their spawn...
+HARD_BASE_OVERRIDE = 2.5   # ...unless the edge is this many times the required ratio
+BASE_START_RADIUS = 16     # START a fight this close only with a big edge (continuing is allowed); see start_radius()
+NEAR_BASE_START_MULT = 1.6 # ...namely this many times the usual required ratio
 DECISION_RESET = 6         # quiet rounds before the decision memory is forgotten
-ENEMY_MEMORY = 4           # rounds an out-of-sight unit still counts in the ratio
+ENEMY_MEMORY = 8           # rounds an out-of-sight unit still counts in the ratio
 MEMORY_RADIUS = 12
 RANGED_CHASE_TURNS = 1
 REJOIN_COOLDOWN = 6        # rounds after a rejoin during which maybe_join is ignored
 
 HELP_RADIUS = 16           # an unseen ally whose last known spot (or the target camp) is this close can still help
 ALLY_MEMORY = 40           # rounds an ally's last known spot is trusted
+ENEMY_GHOST_WEIGHT = 0.0   # each enemy squad member out of sight counts this much of the average one in sight
 GHOST_WEIGHT = 0.85        # unseen reinforcements count a bit less than allies standing next to us
 CALL_PATIENCE = 8          # rounds a kiting champion holds its call for help after losing sight of the enemy
 KITE_HOME_WEIGHT = 0.2     # kiting: flee towards allies, not towards the spawn
@@ -270,8 +274,38 @@ def _ghost_spots(me):
 
 # ---------------------- decision
 
+_enemy_n = None
+
+
+def _enemy_total():
+    """Number of champion bodies the enemy drafted (Cassi & Issac are two)."""
+    global _enemy_n
+    if _enemy_n is None:
+        n = 0
+        try:
+            for pick in cambc.draft.current_draft(Team.ENEMY):
+                n += 2 if pick == cambc.ChampionDraft.CASSI_AND_ISSAC else 1
+        except Exception:
+            n = 0
+        _enemy_n = n
+    return _enemy_n
+
+
+def enemy_ghosts(enemies):
+    """Enemy squad members that are not in `enemies`: the rest of the squad is usually a few tiles
+    behind the one we see (vision is only 8), so count each of them as a share of the average
+    one in sight. Judging a fight by the first enemy alone made champions charge a whole squad."""
+    missing = _enemy_total() - len(enemies)
+    if missing <= 0 or not enemies:
+        return []
+    dps = sum(u.dps for u in enemies) / len(enemies)
+    hp = sum(u.hp for u in enemies) / len(enemies)
+    return [_Ghost(None, ENEMY_GHOST_WEIGHT * dps, ENEMY_GHOST_WEIGHT * hp, None)] * missing
+
+
 def assess(me, enemies, allies):
     """(ratio, required, panic) with no side effects."""
+    enemies = list(enemies) + enemy_ghosts(enemies)
     a_dps = sum(u.dps for u in allies)
     a_hp = sum(u.hp for u in allies)
     e_dps = sum(u.dps for u in enemies)
@@ -285,6 +319,23 @@ def assess(me, enemies, allies):
     return ratio, required, panic
 
 
+_start_radius = None
+
+
+def start_radius():
+    """How close to the enemy spawn we refuse to START a fight.
+
+    BASE_START_RADIUS, but never more than half the gap between the two spawns: on a map
+    where they are close (swirl: 14 tiles apart) the full radius would cover our own half of
+    the map as well and the squad could never fight an enemy that walks up to it.
+    """
+    global _start_radius
+    if _start_radius is None:
+        gap = min(spawn_distance(t, Team.ENEMY) for t in game_map.spawn_region(Team.ALLY).positions())
+        _start_radius = max(BASE_HARD_RADIUS, min(BASE_START_RADIUS, gap // 2))
+    return _start_radius
+
+
 def decide(me, enemies, allies):
     """(fight?, ratio, required) with hysteresis. Replaces the old assess()."""
     global _decision, _decision_round, _decision_allies
@@ -293,11 +344,14 @@ def decide(me, enemies, allies):
     n_allies = len(allies)
     pos = me.position()
     hard_base = near_enemy_base(pos, BASE_HARD_RADIUS)
-    start_ok = not near_enemy_base(pos, BASE_START_RADIUS)
+    # Near their spawn a fight is only started with a clear edge (they heal and shop there);
+    # on maps where the spawns are close that is most of the map, so a big edge is enough.
+    start_ok = (not near_enemy_base(pos, start_radius())
+                or ratio >= required * NEAR_BASE_START_MULT)
     held = rnd - _decision_round
     cont = CONTINUE_RATIO + (required - BASE_RATIO)
 
-    if panic or hard_base:
+    if panic or (hard_base and ratio < required * HARD_BASE_OVERRIDE):
         want = "retreat"
     elif _decision == "fight":
         keep = ratio >= cont or (held < FIGHT_COMMIT and ratio >= 0.6)
@@ -986,6 +1040,10 @@ def away_turn(me, st):
                 return False
             _kite = False
             unpublish_zone()
+        if (me.health() >= RETREAT_REJOIN_HEALTH * me.max_health()
+                and rnd - _last_enemy_round >= RETREAT_QUIET_TURNS):
+            rejoin(me, st)                  # stepped back from a fight we did not take: no reason to walk home
+            return False
         return retreat_no_enemies(me, st)
 
     # _mode is None: camp_fight set AWAY (recall / camp retreat). Its own logic keeps running.

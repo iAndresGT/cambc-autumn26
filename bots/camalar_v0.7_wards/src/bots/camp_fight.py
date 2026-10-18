@@ -24,7 +24,7 @@ from bots.common import (
     TARGET_ID_BYTE, CAPTURE_ID_BYTE,
     get_capturer, set_capturer, get_plan_seq, bump_plan_seq, is_away, set_away, away_mask,
     REPLAN_REQUEST_BIT, REPLANNED_BIT, near_enemy_base,
-    _set_flag, MEM, touch, vmemo, walk_blocked, dash_blocked, visible_tiles, enemy_champions,
+    _set_flag, MEM, touch, vmemo, walk_blocked, dash_blocked, visible_tiles, enemy_champions, ally_champions,
     distance_field, fresh_field, free_step,
 )
 from drafting import lookup_codec
@@ -33,7 +33,11 @@ CT = cambc.ChampionType
 Team = cambc.Team
 
 START_RATIO = 1.0             # (damage*health)/(camp_damage*camp_health) to START a fight (same as the old 'value >= 0')
-AWAKE_RATIO = 0.7             # bar once the camp is awake: backing off then costs more than fighting on
+AWAKE_RATIO = 0.55            # bar once the camp is awake: backing off then costs more than fighting on
+APPROACH_START = 4            # asleep camp: allies in sight this close to it count as joining the fight
+APPROACH_FIGHT = 9            # awake camp: allies in sight this close count (they are walking in)
+FINISH_TURNS = 5              # an awake camp the squad kills within this many rounds is finished whatever the ratio
+FINISH_MARGIN = 0.85          # a wounded champion stays while the squad kills the camp in this share of its own survival time
 WAIT_RELAX_PER_TURN = 0.02    # the start bar drops this much per round spent waiting for the rest of the squad
 WAIT_MIN_RATIO = 0.75         # ...but never below this
 WAIT_REPLAN_TURNS = 30        # waiting this long without being able to start: ask the leader for another camp
@@ -46,6 +50,7 @@ CAPTURE_TIMEOUT = 60          # rounds a (camp, capturer) pair may stay pending 
 RESPAWN_GRACE = 2             # rounds in "Respawning" without a reward before the capture is dropped
 IDLE_RECALL_TURNS = 4         # turns without a target (and nothing to capture) before recalling home
 REPLAN_COOLDOWN = 50          # rounds an abandoned (re-planned) camp is not picked again
+REPLAN_SIGHT_DIST = 12        # enemies seen near their base re-plan the target only if it is this close to them
 REPLAN_FAR_DIST = 20          # after a chase, re-plan when the target camp is farther than this
 MILESTONE_GOLD = 150
 DEBUG_STATUS = False          # True: log a status line every 25 rounds (shared memory, health...)
@@ -520,14 +525,105 @@ def _camp_now(target, stats, key):
     return stats["health"], stats["damage"], awake
 
 
+def _live_health():
+    """{champion type: current health} of this champion and the allies in sight (memoized per vision)."""
+    def build():
+        out = {}
+        me = cambc.me()
+        out[me.champion_name()] = me.health()
+        for ch in ally_champions():
+            try:
+                out[ch.champion_name()] = ch.health()
+            except Exception:
+                continue
+        return out
+    return vmemo("livehp", build)
+
+
+def _present_mask(target, absent, radius, force_bit=0):
+    """Squad members that count as part of the fight at `target`.
+
+    Those in position (ARRIVED) plus every ally in sight that stands within `radius` of the
+    camp: they are walking in, so the squad must not judge itself by the first arrivals alone
+    (that made the early ones back off, then the next ones, and nobody ever fought).
+    The capturer of another camp is not counted.
+    """
+    full = full_mask()
+    mask = (MEM[ARRIVED_BYTE] & full & ~absent) | force_bit
+    focus = focused_camp(target)
+    center = focus.position() if focus is not None else target
+    skip = absent
+    if MEM[CAPTURE_ID_BYTE] != NONE:
+        capturer = get_capturer()
+        if capturer != NONE:
+            skip |= 1 << capturer
+    for ch in [cambc.me()] + list(ally_champions()):
+        try:
+            name = ch.champion_name()
+            if name not in SQUAD:
+                continue
+            bit = 1 << SQUAD.index(name)
+            if (bit & skip) or (mask & bit):
+                continue
+            if ch.is_alive() and ch.position().chebyshev_distance(center) <= radius:
+                mask |= bit
+        except Exception:
+            continue
+    return mask & full
+
+
+def _fight_ratio(target, key, absent, force_bit=0):
+    """(ratio, awake, camp_hp, damage) of the squad members present at `target`, or None."""
+    stats = _camp_stats(target)
+    if stats is None:
+        return None
+    camp_hp, camp_dmg, awake = _camp_now(target, stats, key)
+    radius = APPROACH_FIGHT if (awake or key in _engaged) else APPROACH_START
+    ready = _present_mask(target, absent, radius, force_bit)
+    if not ready:
+        return None
+    names = [name for i, name in enumerate(SQUAD) if ready & (1 << i)]
+    damage, health = helper.damage_and_health(names, live=_live_health())
+    health = max(health, 1.0)
+    return (damage * health) / max(camp_dmg * camp_hp, 1e-6), awake, camp_hp, damage
+
+
+def camp_finishable(me, target, camps):
+    """True when the squad kills the live monsters before THIS champion would go down.
+
+    A wounded champion that is about to win the fight must not leave it: the camp heals
+    when left alone and the whole attack would be wasted.
+    """
+    try:
+        hp = sum(c.health() for c in camps)
+        absent = (MEM[DEAD_BYTE] | away_mask()) & full_mask()
+        mask = _present_mask(target, absent, APPROACH_FIGHT, 1 << my_index())
+        names = [name for i, name in enumerate(SQUAD) if mask & (1 << i)]
+        damage, _ = helper.damage_and_health(names, live=_live_health())
+        if damage <= 0:
+            return False
+        pos = me.position()
+        incoming = 0.0
+        for c in camps:
+            if (c.strength() > 0 and camp_awake(c)
+                    and c.position().chebyshev_distance(pos) <= c.attack_range()):
+                incoming += c.strength()
+        if incoming <= 0:
+            return True
+        return hp / damage <= FINISH_MARGIN * me.health() / incoming
+    except Exception:
+        return False
+
+
 def squad_ready(target):
-    """True when the champions ready next to `target` can start (or keep) the fight.
+    """True when the champions at (or walking into) `target` can start (or keep) the fight.
 
     Everyone alive being in position always starts it (when at least two are alive).
-    Otherwise power ratio = (damage * health) / (camp_damage * camp_health) of the ready
-    champions (own current health, camp's CURRENT health once awake) must reach a bar:
+    Otherwise power ratio = (damage * health) / (camp_damage * camp_health) of the present
+    champions (their CURRENT health, camp's CURRENT health once awake) must reach a bar:
       * asleep camp: START_RATIO, relaxed by WAIT_RELAX_PER_TURN per round of waiting (to WAIT_MIN_RATIO),
-      * awake camp:  AWAKE_RATIO (backing off from an awake camp gains nothing).
+      * awake camp:  AWAKE_RATIO (backing off from an awake camp gains nothing: it heals),
+        or nothing at all when the squad kills what is left within FINISH_TURNS.
     """
     key = (target.x, target.y)
     now = cambc.round_number()
@@ -548,21 +644,15 @@ def squad_ready(target):
         _engaged_absent[key] = absent
         return True
 
-    ready = arrived & ~absent
-    stats = _camp_stats(target)
-    if not ready or stats is None:
+    result = _fight_ratio(target, key, absent, 1 << my_index())
+    if result is None:
         return False
-
-    names = [name for i, name in enumerate(SQUAD) if ready & (1 << i)]
-    damage, health = helper.damage_and_health(names)
-    me = cambc.me()
-    if me.champion_name() in names:
-        health = max(health - (me.max_health() - me.health()), 1.0)
-    camp_hp, camp_dmg, awake = _camp_now(target, stats, key)
-    ratio = (damage * health) / max(camp_dmg * camp_hp, 1e-6)
+    ratio, awake, camp_hp, damage = result
 
     if awake:
         bar = AWAKE_RATIO
+        if damage > 0 and camp_hp / damage <= FINISH_TURNS:
+            bar = 0.0
     else:
         seq = get_plan_seq()
         entry = _wait_since.get(key)
@@ -945,21 +1035,14 @@ def _about_to_fight(target):
     absent = (MEM[DEAD_BYTE] | away_mask()) & full
     if (1 << my_index()) & absent:
         return False
-    ready = (MEM[ARRIVED_BYTE] | (1 << my_index())) & full & ~absent
-    if not ready:
+    result = _fight_ratio(target, key, absent, 1 << my_index())
+    if result is None:
         return False
-    stats = _camp_stats(target)
-    if stats is None:
-        return False
-    names = [name for i, name in enumerate(SQUAD) if ready & (1 << i)]
-    damage, health = helper.damage_and_health(names)
-    me = cambc.me()
-    if me.champion_name() in names:
-        health = max(health - (me.max_health() - me.health()), 1.0)
-    camp_hp, camp_dmg, awake = _camp_now(target, stats, key)
-    ratio = (damage * health) / max(camp_dmg * camp_hp, 1e-6)
+    ratio, awake, camp_hp, damage = result
     if awake:
         bar = AWAKE_RATIO
+        if damage > 0 and camp_hp / damage <= FINISH_TURNS:
+            bar = 0.0
     else:
         now = cambc.round_number()
         entry = _wait_since.get(key)
@@ -1359,8 +1442,13 @@ class SquadState:
         target = camp_position(tid)
         if target is None:
             return
-        if not (force or near_enemy_base(target) or (sight_pos is not None and near_enemy_base(sight_pos))):
-            return
+        if not force:
+            # Enemies near their spawn only matter when they are close to OUR camp too: a far camp
+            # is not given up because someone strolls around the enemy base (that caused re-plan storms).
+            near_sight = (sight_pos is not None and near_enemy_base(sight_pos)
+                          and sight_pos.chebyshev_distance(target) <= REPLAN_SIGHT_DIST)
+            if not (near_enemy_base(target) or near_sight):
+                return
         mem[ARRIVED_BYTE] |= REPLAN_REQUEST_BIT
         log("replan requested: target", camp_label(tid), "sight", sight_pos)
 
@@ -1631,6 +1719,8 @@ class SquadState:
         if not _retreating:
             if not (low and awake):                     # was: low and camps (even sleeping ones)
                 return False
+            if camps and target is not None and camp_finishable(me, target, camps):
+                return False                            # the camp is about to die: stay and finish it
             _retreating = True
             set_away(True)                      # leaving: the team stops waiting for us
             log("retreating at health", me.health(), "/", me.max_health(), "round", cambc.round_number(),
