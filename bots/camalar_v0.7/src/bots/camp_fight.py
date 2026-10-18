@@ -55,7 +55,7 @@ ABILITY_ORDER = {
     CT.RYTH: (0, 1),      # T1: 1xFocus + stun, T2: attack reset
     CT.TAVI: (1, 0),      # T1: 2.2xFocus + stun, T2: attack reset
     CT.VENDETTA: (0,),    # attack reset only
-    CT.STELLAR: (0, 1),
+    CT.STELLAR: (0, 1),   # bolt, unless the area hits harder (_spell_options)
     CT.CASSI: (0, 1),     # damage first; stun when slot 0 is on cooldown or she walked
     CT.ISSAC: (0,),       # attack reset only
 }
@@ -802,38 +802,218 @@ def _excludes_walking(ability):
         return True
 
 
+def _spell_damage(ability):
+    """Damage one hit of this spell would deal. A pure stun reports 0."""
+    try:
+        return max(0.0, float(ability.damage_amount()))
+    except Exception:
+        return 0.0
+
+
+def _aoe_radius(ability):
+    try:
+        radius = float(ability.info().radius)
+        if radius > 0:
+            return radius
+    except Exception:
+        pass
+    return 1.0
+
+
+def _best_aoe_camp(ability, camps):
+    """(camp, hits) at the in-range tile that covers the most monsters.
+
+    `camps` is in danger order, so a tie stays on the more dangerous monster.
+    """
+    radius = _aoe_radius(ability)
+    try:
+        tiles = ability.valid_tiles()
+    except Exception:
+        return None, 0
+    best, best_n = None, 0
+    for camp in camps:
+        try:
+            pos = camp.position()
+        except Exception:
+            continue
+        if not tiles.is_set(pos):
+            continue
+        n = 0
+        for other in camps:
+            try:
+                if other.position().chebyshev_distance(pos) <= radius:
+                    n += 1
+            except Exception:
+                continue
+        if n > best_n:
+            best, best_n = camp, n
+    return best, best_n
+
+
+def _spell_options(me, camps, walked):
+    """Ready spells that already reach, best damage first.
+
+    ABILITY_ORDER breaks ties, so a bolt wins over an area that hits the same
+    amount, and a zero-damage stun is used only when nothing else can hit.
+    Attack resets are not included.
+    """
+    options = []
+    for index, slot in enumerate(ABILITY_ORDER.get(me.champion_name(), ())):
+        ability = me.abilities()[slot]
+        try:
+            if not ability.is_ready() or ability.is_attack_reset():
+                continue
+        except Exception:
+            continue
+        exclusive = _excludes_walking(ability)
+        if walked and exclusive:
+            continue
+        try:
+            ground_aoe = ability.is_aoe_damage() or (
+                ability.can_target_ground() and not ability.can_target_camps()
+                and not ability.can_target_enemies())
+        except Exception:
+            ground_aoe = False
+        if ground_aoe:
+            camp, hits = _best_aoe_camp(ability, camps)
+            if camp is None:
+                continue
+            score = _spell_damage(ability) * max(hits, 1)
+        else:
+            try:
+                camp = _in_range(camps, ability.valid_tiles())
+            except Exception:
+                camp = None
+            if camp is None:
+                continue
+            score = _spell_damage(ability)
+        options.append((score, index, ability, camp, exclusive))
+    options.sort(key=lambda item: (-item[0], item[1]))
+    return [(ability, camp, exclusive) for score, index, ability, camp, exclusive in options]
+
+
+def _fire(ability, camp):
+    try:
+        if ability.use(camp.position() if ability.can_target_ground() else camp):
+            mark_awake(camp)
+            touch()
+            return True
+    except Exception as error:
+        log("cast failed", ability.slot(), error)
+    return False
+
+
+def _cast_before_step(me, camps):
+    """Cast when the best spell already reaches and forbids walking.
+
+    True means the step must not happen: walking would cancel that cast.
+    A walk-compatible spell is left until after the step.
+    """
+    if not me.can_cast() or not me.can_move():
+        return False
+    options = _spell_options(me, camps, walked=False)
+    if not options or not options[0][2]:
+        return False
+    for ability, camp, exclusive in options:
+        if exclusive and _fire(ability, camp):
+            return True
+    return False
+
+
+def _camp_in_reach(me, camps):
+    reach = me.attack_range()
+    pos = me.position()
+    for camp in camps:
+        try:
+            if camp.position().chebyshev_distance(pos) <= reach:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _about_to_fight(target):
+    """True when counting this champion as ready would start the fight, or it has started.
+
+    A spell is not spent on a sleeping camp the squad is still walking toward.
+    This does not mark the fight engaged: clear_camp does that once someone is in position.
+    """
+    key = (target.x, target.y)
+    if key in _engaged:
+        return True
+    full = full_mask()
+    absent = (MEM[DEAD_BYTE] | away_mask()) & full
+    if (1 << my_index()) & absent:
+        return False
+    ready = (MEM[ARRIVED_BYTE] | (1 << my_index())) & full & ~absent
+    if not ready:
+        return False
+    stats = _camp_stats(target)
+    if stats is None:
+        return False
+    names = [name for i, name in enumerate(SQUAD) if ready & (1 << i)]
+    damage, health = helper.damage_and_health(names)
+    me = cambc.me()
+    if me.champion_name() in names:
+        health = max(health - (me.max_health() - me.health()), 1.0)
+    camp_hp, camp_dmg, awake = _camp_now(target, stats, key)
+    ratio = (damage * health) / max(camp_dmg * camp_hp, 1e-6)
+    if awake:
+        bar = AWAKE_RATIO
+    else:
+        now = cambc.round_number()
+        entry = _wait_since.get(key)
+        waited = 0 if entry is None or entry[1] != get_plan_seq() else now - entry[0]
+        bar = max(WAIT_MIN_RATIO, START_RATIO - WAIT_RELAX_PER_TURN * waited)
+    return ratio >= bar
+
+
+def _opener(me, target):
+    """Cast a spell that already reaches. True = that cast forbids walking, so do not step.
+
+    A walk-compatible spell is cast and the caller still steps.
+    """
+    camps = live_camps(target)
+    if not camps or not me.can_cast() or not me.can_move():
+        return False
+    options = _spell_options(me, by_danger(camps), walked=False)
+    if not options:
+        return False
+    try:
+        if not _about_to_fight(target):
+            return False
+    except Exception:
+        return False
+    for ability, camp, exclusive in options:
+        if _fire(ability, camp):
+            return exclusive
+    return False
+
+
 def _cast(me, camps, kind="any"):
     """kind: "spell" = only non-reset abilities, "reset" = only attack resets."""
     if not me.can_cast():
         return False
     walked = not me.can_move()
+    if kind != "reset":
+        for ability, camp, _exclusive in _spell_options(me, camps, walked):
+            if _fire(ability, camp):
+                return True
+        if kind == "spell":
+            return False
     for slot in ABILITY_ORDER.get(me.champion_name(), ()):
         ability = me.abilities()[slot]
-        if not ability.is_ready():
-            continue
-        is_reset = ability.is_attack_reset()
-        if kind == "spell" and is_reset:
-            continue
-        if kind == "reset" and not is_reset:
+        if not ability.is_ready() or not ability.is_attack_reset():
             continue
         if walked and _excludes_walking(ability):
             continue
         try:
-            if is_reset:
-                if me.can_attack():
-                    continue
-                if ability.use():
-                    touch()
-                    _attack(me, camps)
-                    return True
-            else:
-                camp = _in_range(camps, ability.valid_tiles())
-                if camp is None:
-                    continue
-                if ability.use(camp.position() if ability.can_target_ground() else camp):
-                    mark_awake(camp)
-                    touch()
-                    return True
+            if me.can_attack() or not _camp_in_reach(me, camps):
+                continue
+            if ability.use():
+                touch()
+                _attack(me, camps)
+                return True
         except Exception as error:
             log("cast failed", slot, error)
     return False
@@ -852,15 +1032,20 @@ def _fight(me, target):
     camps = by_danger(camps)
     focus = camps[0]
 
-    # In-combat step: if focus is not in attack range, step closer if possible
-    if me.can_move() and not me.attack_tiles().is_set(focus.position()):
+    # A spell that already reaches and forbids walking is the whole turn: stepping
+    # would cancel it. Wolf and elk only hit at range 3, so range 4 is a free cast.
+    held = _cast_before_step(me, camps)
+    if not held and me.can_move() and not me.attack_tiles().is_set(focus.position()):
         blocked = blocked_tiles(target)
         goals = approach_goals(focus.position(), me, blocked)
         if not goals.is_empty():
             gap = me.position().chebyshev_distance(focus.position())
-            step_towards(me, blocked, goals, allow_dash=gap > 4)
+            # Gap == attack range + 1 is one walk into melee, which keeps the reset
+            # for a second auto. Farther than that, a dash is what lands the hit.
+            step_towards(me, blocked, goals, allow_dash=gap > me.attack_range() + 1)
 
-    _cast(me, camps, "spell")   # before the attack, while movement is still unspent
+    if not held:
+        _cast(me, camps, "spell")   # before the attack, while movement is still unspent
     if is_cleared(target):
         return
     if _attack(me, camps) and is_cleared(target):
@@ -1210,7 +1395,10 @@ class SquadState:
             return
         arrived = self.arrived
         if not arrived:
-            move_towards(target)
+            # Last steps of the approach: the spell is already in range. Cast it
+            # before the walk that would make an exclusive spell illegal.
+            if not _opener(me, target):
+                move_towards(target)
             arrived = has_arrived(target)
             if arrived:
                 _set_flag(ARRIVED_BYTE, True)

@@ -12,11 +12,16 @@ squad carries gems (risk). Once a fight has started the bar is lower, so the squ
 does not flip-flop every turn.
 
 Fight (fight_turn): focus one target (lethal first, then fastest to kill, gem
-carriers preferred), stun the most dangerous enemy, cast damage, attack, reset.
-Retreat (retreat_turn): stun chasers, run (walk or dash) to maximise distance
-from enemies while heading home. Retreat is a persistent mode: once nothing is
-visible any more (retreat_no_enemies) the champion tributes, walks home or
-recalls, and rejoins the camp team at spawn with full health.
+carriers preferred). Cast a damaging stun, otherwise the hit with the most
+damage (an area when it outdamages the bolt). A stun that deals nothing is used
+only when the swing it denies is larger than that hit, or when no hit is ready.
+Then attack and reset. A spell that already reaches and forbids walking is cast
+instead of stepping.
+Retreat (retreat_turn): stun chasers. A stun that forbids walking is still cast when
+one step would not leave their attack range; otherwise run (walk or dash) to
+maximise distance from enemies while heading home. Retreat is a persistent mode:
+once nothing is visible any more (retreat_no_enemies) the champion tributes, walks
+home or recalls, and rejoins the camp team at spawn with full health.
 
 "Away from the camp team" protocol: a champion that leaves to fight or retreat sets
 its AWAY bit in shared memory (see bots/common.py) and publishes a hunt zone. Allies
@@ -326,7 +331,7 @@ def _burst(me):
     total = me.strength()
     for ab in me.abilities():
         try:
-            if ab.is_ready() and ab.is_damage():
+            if ab.is_ready() and (ab.is_damage() or ab.is_aoe_damage() or ab.is_cc()):
                 total += ab.damage_amount()
         except Exception:
             continue
@@ -365,52 +370,163 @@ def _in_range(ab, u):
         return False
 
 
-def _best_aoe_center(ab, enemies):
+def _ability_damage(ab):
+    try:
+        return max(0.0, float(ab.damage_amount()))
+    except Exception:
+        return 0.0
+
+
+def _aoe_radius(ab):
+    try:
+        radius = float(ab.info().radius)
+        if radius > 0:
+            return radius
+    except Exception:
+        pass
+    return 1.0
+
+
+def _is_stun(ab):
+    """Crowd control, including an area spell whose effect duration is a stun."""
+    try:
+        if ab.is_cc():
+            return True
+        if ab.is_aoe_damage():
+            return int(ab.info().duration) > 0
+    except Exception:
+        return False
+    return False
+
+
+def _ready_casts(me, moved):
+    out = []
+    for ab in me.abilities():
+        try:
+            if not ab.is_ready() or ab.is_attack_reset() or ab.is_dash():
+                continue
+            if moved and _excludes_walking(ab):
+                continue
+        except Exception:
+            continue
+        out.append(ab)
+    return out
+
+
+def _stun_targets(ab, enemies):
+    return [u for u in enemies if not u.stunned and u.name != CT.MARCELLA and _in_range(ab, u)]
+
+
+def _best_aoe_center(ab, enemies, focus=None):
+    radius = _aoe_radius(ab)
     best, best_n = None, 0
     for u in enemies:
         if not _in_range(ab, u):
             continue
-        n = sum(1 for v in enemies if v.pos.chebyshev_distance(u.pos) <= 1)
-        if n > best_n:
+        n = sum(1 for v in enemies if v.pos.chebyshev_distance(u.pos) <= radius)
+        if n > best_n or (n == best_n and n > 0 and u is focus):
             best, best_n = u, n
-    return best
+    return best, best_n
+
+
+def _spell_choice(me, enemies, focus, moved):
+    """(ability, unit) to cast, or None.
+
+    A damaging stun is the cast (it is the nuke). Otherwise the hit with the
+    most damage, counting every monster an area would touch. A stun that deals
+    nothing replaces that hit only when the swing it denies is larger, and it
+    is still cast when no damaging spell is ready.
+    """
+    abilities = _ready_casts(me, moved)
+    for ab in abilities:
+        try:
+            if ab.is_cc() and _ability_damage(ab) > 0 and ab.can_target_enemies():
+                targets = _stun_targets(ab, enemies)
+                if targets:
+                    return ab, max(targets, key=lambda u: u.dps)
+        except Exception:
+            continue
+
+    best_ab, best_target, best_score = None, None, 0.0
+    for ab in abilities:
+        try:
+            if ab.is_cc() and _ability_damage(ab) <= 0:
+                continue
+            # Ground spells (Ryth's area stun, Stellar's area) are not is_damage().
+            ground = ab.can_target_ground() and not ab.can_target_enemies()
+            if ab.is_aoe_damage() or ground:
+                target, hits = _best_aoe_center(ab, enemies, focus)
+                if target is None or hits <= 0:
+                    continue
+                score = _ability_damage(ab) * hits
+            elif ab.is_damage() and _in_range(ab, focus):
+                target = focus
+                score = _ability_damage(ab)
+            else:
+                continue
+        except Exception:
+            continue
+        if score > best_score:
+            best_ab, best_target, best_score = ab, target, score
+
+    for ab in abilities:
+        try:
+            if not (ab.is_cc() and _ability_damage(ab) <= 0 and ab.can_target_enemies()):
+                continue
+        except Exception:
+            continue
+        targets = _stun_targets(ab, enemies)
+        if not targets:
+            continue
+        threat = max(targets, key=lambda u: u.dps)
+        if threat.dps > best_score:
+            return ab, threat
+    if best_ab is not None and best_score > 0:
+        return best_ab, best_target
+
+    for ab in abilities:
+        try:
+            if not (ab.is_cc() and _ability_damage(ab) <= 0 and ab.can_target_enemies()):
+                continue
+        except Exception:
+            continue
+        targets = _stun_targets(ab, enemies)
+        if targets:
+            return ab, max(targets, key=lambda u: u.dps)
+    return None
 
 
 def _cast_spells(me, enemies, focus):
-    """One successful cast per turn: stun > damage > shield."""
+    """One successful cast: the choice from _spell_choice, else a shield."""
     if not me.can_cast():
         return False
-    moved = not me.can_move()
-    abilities = [a for a in me.abilities() if a.is_ready()]
-    if moved:
-        abilities = [a for a in abilities if not _excludes_walking(a)]
-
-    # 1. crowd control on the most dangerous enemy that is not stunned yet
-    for ab in abilities:
-        if ab.is_cc() and ab.can_target_enemies():
-            targets = [u for u in enemies if not u.stunned and u.name != CT.MARCELLA and _in_range(ab, u)]
-            if targets and _use(ab, max(targets, key=lambda u: u.dps)):
+    choice = _spell_choice(me, enemies, focus, moved=not me.can_move())
+    if choice is not None and _use(choice[0], choice[1]):
+        return True
+    if not me.can_cast():
+        return False
+    for ab in me.abilities():
+        try:
+            if not ab.is_ready() or not ab.is_shield():
+                continue
+            if not me.can_move() and _excludes_walking(ab):
+                continue
+            if any(u.pos.chebyshev_distance(me.position()) <= 4 for u in enemies) and ab.use():
+                touch()
                 return True
-    # 2. damage: area where it hits 2+, otherwise single target on the focus
-    for ab in abilities:
-        if not ab.is_damage():
+        except Exception:
             continue
-        if ab.is_aoe_damage():
-            centre = _best_aoe_center(ab, enemies)
-            if centre is not None and _use(ab, centre):
-                return True
-        elif _in_range(ab, focus) and _use(ab, focus):
-            return True
-    # 3. self shield when enemies are close
-    for ab in abilities:
-        if ab.is_shield() and any(u.pos.chebyshev_distance(me.position()) <= 4 for u in enemies):
-            try:
-                if ab.use():
-                    touch()
-                    return True
-            except Exception:
-                pass
     return False
+
+
+def _cast_holding(me, enemies, focus):
+    """Cast when the best spell already reaches and forbids walking. True = do not step."""
+    if not me.can_cast() or not me.can_move():
+        return False
+    choice = _spell_choice(me, enemies, focus, moved=False)
+    if choice is None or not _excludes_walking(choice[0]):
+        return False
+    return _use(choice[0], choice[1])
 
 
 def _basic_attack(me, target):
@@ -429,26 +545,33 @@ def fight_turn(me, enemies, hold=False):
     focus = pick_focus(me, enemies)
     melee = me.attack_range() <= 1
     in_reach = any(me.attack_tiles().is_set(u.pos) for u in enemies)
-    if (not hold and me.can_move() and not me.attack_tiles().is_set(focus.pos)
-            and (melee or not in_reach)):
-        blocked = _blocked()
-        goals = tiles_around(focus.pos, me.attack_range()) & ~blocked
-        if not goals.is_empty():
-            gap = me.position().chebyshev_distance(focus.pos)
-            step_towards(me, blocked, goals, allow_dash=gap > 4)
-        if not melee:
-            return
-        focus = pick_focus(me, enemies)
-
-    _cast_spells(me, enemies, focus)
+    held = False
+    if not hold:
+        # Range-4 spells forbid walking. Cast them before a step that would cancel them.
+        held = _cast_holding(me, enemies, focus)
+        if (not held and me.can_move() and not me.attack_tiles().is_set(focus.pos)
+                and (melee or not in_reach)):
+            blocked = _blocked()
+            goals = tiles_around(focus.pos, me.attack_range()) & ~blocked
+            if not goals.is_empty():
+                gap = me.position().chebyshev_distance(focus.pos)
+                stepped = step_towards(
+                    me, blocked, goals, allow_dash=gap > me.attack_range() + 1)
+                if stepped:
+                    focus = pick_focus(me, enemies)
+    if not held:
+        _cast_spells(me, enemies, focus)
     attacked = _basic_attack(me, focus)
     if not attacked and me.can_attack():                       # focus out of range: hit anything in range
         for u in sorted(enemies, key=lambda u: u.hp):
             if _basic_attack(me, u):
                 attacked = True
                 break
-    # attack reset: only worth it once the basic attack was already spent
-    if me.can_cast() and not me.can_attack():
+    # attack reset: only once an attack was spent, and only when a second hit can land
+    pos = me.position()
+    reach = me.attack_range()
+    can_land = any(u.pos.chebyshev_distance(pos) <= reach for u in enemies)
+    if me.can_cast() and not me.can_attack() and can_land:
         for ab in me.abilities():
             if ab.is_ready() and ab.is_attack_reset():
                 try:
@@ -561,18 +684,58 @@ def _escape_from(me, epos, kite=False):
     return safe_move(me, best - pos)
 
 
-def _stun_chaser(me, enemies):
-    """Stun the nearest enemy before running, if the stun does not forbid walking."""
-    if not me.can_cast():
-        return False
+def _step_escapes(me, enemies):
+    """True when one walk leaves every enemy's attack range."""
     pos = me.position()
-    for ab in me.abilities():
-        if not (ab.is_ready() and ab.is_cc() and ab.can_target_enemies()) or _excludes_walking(ab):
-            continue
-        targets = [u for u in enemies if not u.stunned and u.name != CT.MARCELLA and _in_range(ab, u)]
-        if targets and _use(ab, min(targets, key=lambda u: u.pos.chebyshev_distance(pos))):
+    tiles = [t for t in (tiles_around(pos, 1) & ~_blocked()).positions() if t != pos]
+    if not tiles:
+        return False
+    ranges = []
+    for u in enemies:
+        try:
+            ranges.append((u.pos, u.ch.attack_range()))
+        except Exception:
+            ranges.append((u.pos, 1 if u.melee else 3))
+    for tile in tiles:
+        if all(tile.chebyshev_distance(p) > reach for p, reach in ranges):
             return True
     return False
+
+
+def _stun_chaser(me, enemies):
+    """Stun the nearest chaser.
+
+    Returns "stay" when the stun forbids walking and a step would not escape,
+    "hit" when the champion can still run, None when nothing was cast.
+    """
+    if not me.can_cast() or not enemies:
+        return None
+    escapes = _step_escapes(me, enemies)
+    pos = me.position()
+    chosen = None
+    for ab in me.abilities():
+        try:
+            if not ab.is_ready() or not _is_stun(ab):
+                continue
+        except Exception:
+            continue
+        exclusive = _excludes_walking(ab)
+        if exclusive and escapes:
+            continue
+        targets = _stun_targets(ab, enemies)
+        if not targets:
+            continue
+        target = min(targets, key=lambda u: u.pos.chebyshev_distance(pos))
+        # A stun that still allows the run beats standing still for one.
+        rank = (1 if exclusive else 0, -_ability_damage(ab))
+        if chosen is None or rank < chosen[0]:
+            chosen = (rank, ab, target, exclusive)
+    if chosen is None:
+        return None
+    _, ab, target, exclusive = chosen
+    if not _use(ab, target):
+        return None
+    return "stay" if exclusive else "hit"
 
 
 def _at_spawn(me):
@@ -583,7 +746,8 @@ def retreat_turn(me, enemies, st, threats=None, kite=False):
     if _at_spawn(me):
         return False
     threats = threats or enemies
-    _stun_chaser(me, threats)
+    if _stun_chaser(me, threats) == "stay":
+        return True
     if _escape(me, threats, kite):
         return True
     return False
