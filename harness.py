@@ -3,7 +3,7 @@
 
 Run from the project root (where bots/ and maps/ live):
   python harness.py --candidate bot_new --baseline bot_old --probe        # 1 match
-  python harness.py --candidate bot_new --baseline bot_old --workers 4    # all maps, both sides --workers -> parallel matches
+  python harness.py --candidate bot_new --baseline bot_old --workers 4    # all maps, both sides
 
 Both sides are played because Team B wins full ties and the starting team
 alternates. Matches are deterministic (randomness.py is seeded from the spawn),
@@ -22,7 +22,7 @@ import csv
 import glob
 import json
 import math
-#import re
+import re
 import statistics
 import subprocess
 import sys
@@ -165,6 +165,121 @@ def read_logs(out_dir):
     return logs
 
 
+# ------------------------------------------------------------ champion progression
+# stats.json has NO health/strength/focus timelines, and its purchase list is sorted by
+# item type, not by time. The bots log "[TAVI r73] bought 5x shard ItemType.POWER_SHARD_OF_FOCUS",
+# so the timeline is rebuilt from those lines with the rules of the game:
+#   stat = base + growth * shards (a Power emblem counts 6, a Bruiser emblem 5 + 1 of each other stat).
+# (base health, base strength, base focus, growth health, growth strength, growth focus)
+CHAMPION_STATS = {
+    "ryth": (1200, 50, 100, 100, 5, 10), "vespervale": (900, 45, 100, 100, 5, 10),
+    "vendetta": (800, 70, 100, 100, 5, 10), "cassi": (700, 30, 70, 71.25, 3.5, 15),
+    "issac": (900, 40, 100, 95, 4.75, 10), "stellar": (750, 35, 100, 75, 3.5, 10),
+    "prism": (700, 35, 80, 75, 3.5, 10), "marcella": (1200, 45, 50, 100, 5, 10),
+    "willow": (700, 45, 105, 50, 3, 5), "ren": (900, 40, 100, 100, 5, 10),
+    "varg": (1000, 50, 100, 100, 5, 10), "tavi": (750, 35, 100, 75, 5, 10),
+}
+STAT_INDEX = {"HEALTH": 0, "STRENGTH": 1, "FOCUS": 2}
+BUY_RE = re.compile(r"\[([A-Za-z_ ]+?) r(\d+)\] bought (\d+)x shard (?:ItemType\.)?([A-Z_]+)")
+ITEM_RE = re.compile(r"^([A-Z]+)_(SHARD|EMBLEM)_OF_([A-Z]+)$")
+
+
+def champ_key(name):
+    return re.sub(r"[^a-z]", "", str(name).lower())
+
+
+def stat_values(key, shards):
+    """(health, strength, focus) for effective shard counts [health, strength, focus]."""
+    bh, bs, bf, gh, gs, gf = CHAMPION_STATS[key]
+    health = bh + gh * shards[0]
+    strength = bs + gs * shards[1] + (0.01 * (health - bh) if key == "ryth" else 0.0)
+    return [round(health, 2), round(strength, 2), round(bf + gf * shards[2], 2)]
+
+
+def add_item(shards, family, kind, stat, count=1):
+    """Add `count` shards (or emblems) of family/stat to the effective shard counts."""
+    i = STAT_INDEX[stat]
+    for _ in range(count):
+        if kind == "SHARD":
+            shards[i] += 1
+        else:                                   # a finished emblem (5 shards inside)
+            shards[i] += 5
+            if family == "POWER":
+                shards[i] += 1
+            elif family == "BRUISER":
+                for j in range(3):
+                    if j != i:
+                        shards[j] += 1
+
+
+def progression_from_log(key, purchases):
+    """[[round, health, strength, focus], ...] from (round, item name, count) purchases."""
+    shards = [0.0, 0.0, 0.0]
+    owned = {}
+    points = {0: stat_values(key, shards)}
+    for rnd, item, count in sorted(purchases):
+        m = ITEM_RE.match(item)
+        if not m or m.group(2) != "SHARD" or m.group(3) not in STAT_INDEX:
+            continue
+        family, _, stat = m.groups()
+        for _ in range(count):
+            add_item(shards, family, "SHARD", stat)
+            owned[item] = owned.get(item, 0) + 1
+            if owned[item] % 5 == 0:            # five matching shards combine into an emblem
+                if family == "POWER":
+                    shards[STAT_INDEX[stat]] += 1
+                elif family == "BRUISER":
+                    for other in range(3):
+                        if other != STAT_INDEX[stat]:
+                            shards[other] += 1
+        points[rnd] = stat_values(key, shards)
+    return [[r] + v for r, v in sorted(points.items())]
+
+
+def final_from_items(key, items):
+    """Final [health, strength, focus] from stats.json's final inventory ('Power Emblem of Health' ...)."""
+    shards = [0.0, 0.0, 0.0]
+    for entry in items:
+        m = re.match(r"^(\w+) (Shard|Emblem) of (\w+)$", entry["item"])
+        if m and m.group(3).upper() in STAT_INDEX:
+            add_item(shards, m.group(1).upper(), m.group(2).upper(), m.group(3).upper(), int(entry["quantity"]))
+    return stat_values(key, shards)
+
+
+def analyse_progression(result):
+    """{"map", "side", "rounds", "teams": {"cand": [champion...], "base": [...]}} or None."""
+    out = Path(result["out"])
+    stats_path = out / "stats.json"
+    if not stats_path.exists():
+        return None
+    try:
+        d = json.loads(stats_path.read_text())
+    except Exception:
+        return None
+    cand = "teamA" if result["cand_is_a"] else "teamB"
+    logs = read_logs(out)
+    teams = {"cand": [], "base": []}
+    for champ in d.get("champions", []):
+        key = champ_key(champ["name"])
+        if key not in CHAMPION_STATS:
+            continue
+        label = "cand" if champ["team"] == cand else "base"
+        buys = [(int(m.group(2)), m.group(4), int(m.group(3)))
+                for m in BUY_RE.finditer(logs.get(champ["team"], ""))
+                if champ_key(m.group(1)) == key]
+        final_items = final_from_items(key, champ.get("items", []))
+        if buys:
+            points = progression_from_log(key, buys)
+            mismatch = points[-1][1:] != final_items
+        else:                                   # no purchase log: only the final value is known
+            points = [[0] + stat_values(key, [0, 0, 0])]
+            mismatch = False
+        teams[label].append({"name": champ["name"], "logged": bool(buys), "points": points,
+                             "final": final_items, "mismatch": mismatch})
+    return {"map": result["map"], "side": "A" if result["cand_is_a"] else "B",
+            "rounds": d["match"]["roundsCompleted"], "teams": teams}
+
+
 def analyse(result):
     out = result["out"]
     cand = "teamA" if result["cand_is_a"] else "teamB"
@@ -266,7 +381,9 @@ def report(rows):
                    r.get("cand_log_bot_errors")))
 
 
-def write_outputs(run_dir, rows, series):
+def write_outputs(run_dir, rows, series, progression=None):
+    if progression:
+        (run_dir / "progression.json").write_text(json.dumps(progression, separators=(",", ":")))
     (run_dir / "summary.json").write_text(json.dumps(rows, indent=2))
     if rows:
         keys = sorted({k for r in rows for k in r})
@@ -330,21 +447,25 @@ def main():
 
     jobs = [(m, side) for m in maps for side in (True, False)]
     print("%d maps x 2 sides = %d matches -> %s" % (len(maps), len(jobs), run_dir))
-    rows, series = [], {}
+    rows, series, progression = [], {}, {}
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         futures = [pool.submit(run_match, cfg, m, args.candidate, args.baseline, side, run_dir)
                    for m, side in jobs]
         for fut in as_completed(futures):
-            row, ser = analyse(fut.result())
+            result = fut.result()
+            row, ser = analyse(result)
             rows.append(row)
             series[row["name"]] = ser
+            prog = analyse_progression(result)
+            if prog:
+                progression[row["name"]] = prog
             print("  done %-28s win=%s gem_diff=%s rounds=%s %.0fs" %
                   (row["name"], row.get("win"), row.get("gem_diff"), row.get("rounds"),
                    row["seconds"]))
     rows.sort(key=lambda r: r["name"])
-    write_outputs(run_dir, rows, series)
+    write_outputs(run_dir, rows, series, progression)
     report(rows)
-    print("\nFiles in %s: summary.json, summary.csv, gems_over_time.csv, one folder per match" % run_dir)
+    print("\nFiles in %s: summary.json, summary.csv, gems_over_time.csv, progression.json, one folder per match" % run_dir)
 
 
 if __name__ == "__main__":

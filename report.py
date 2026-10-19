@@ -5,12 +5,14 @@
   python report.py results/<run>/summary.csv -o out.html --title "v0.7_wards vs v0.7"
 
 Standard library only; charts are inline SVG (no internet, no matplotlib).
-If gems_over_time.csv is in the same folder, a gem-curve chart is added.
+If gems_over_time.csv is in the same folder, a gem-curve chart is added; if progression.json
+is there, a per-match champion upgrade chart (health/strength/focus) with a match selector is added.
 Open the HTML in any browser (light and dark mode are both handled).
 """
 import argparse
 import csv
 import html
+import json
 import math
 import statistics
 from pathlib import Path
@@ -379,11 +381,177 @@ td.neutral{color:var(--fg)}.chart{width:100%;height:auto;max-width:780px}.charts
 .cand{fill:var(--accent)}.base{fill:var(--neutral)}.link{stroke:var(--line);stroke-width:3}
 .thin{fill:none;stroke:var(--accent);stroke-width:1;opacity:.28}.thick{fill:none;stroke:var(--accent);stroke-width:3}
 ul.find{padding-left:18px}ul.find li{margin:6px 0}.legend span{margin-right:14px;font-size:13px;color:var(--muted)}
+.controls{display:flex;gap:16px;flex-wrap:wrap;margin:8px 0}.controls label{color:var(--muted);font-size:13px}
+select{font:inherit;padding:5px 8px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg);margin-left:6px}
+.chip{display:inline-flex;align-items:center;gap:5px;margin:0 12px 6px 0;font-size:13px;cursor:pointer}
 .dot{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:4px}
 """
 
 
-def build(rows, title, curves):
+PROG_JS = r"""
+(function () {
+  var DATA = __DATA__;
+  var STATS = ["Health", "Strength", "Focus"];
+  var COLORS = {ryth:"#e4572e", tavi:"#2e86ab", vendetta:"#59a14f", cassi:"#b07aa1", issac:"#f28e2b",
+    stellar:"#76b7b2", prism:"#9c755f", marcella:"#edc948", willow:"#ff9da7", ren:"#4e79a7",
+    varg:"#8c564b", vespervale:"#17becf"};
+  var key = function (n) { return n.toLowerCase().replace(/[^a-z]/g, ""); };
+  var ids = Object.keys(DATA).sort();
+  var hidden = {};
+  var mSel = document.getElementById("pmatch"), tSel = document.getElementById("pteam");
+  var maxRounds = 0;
+  ids.forEach(function (id) { maxRounds = Math.max(maxRounds, DATA[id].rounds); });
+
+  function opt(v, t) { var o = document.createElement("option"); o.value = v; o.textContent = t; return o; }
+  mSel.appendChild(opt("__avg__", "Average of all matches"));
+  ids.forEach(function (id) {
+    var d = DATA[id];
+    mSel.appendChild(opt(id, d.map + " \u2014 candidate as team " + d.side + " (" + d.rounds + " rounds)"));
+  });
+  [["both", "Candidate and baseline"], ["cand", "Candidate only"], ["base", "Baseline only"]].forEach(function (p) {
+    tSel.appendChild(opt(p[0], p[1]));
+  });
+
+  var names = {};
+  ids.forEach(function (id) { ["cand", "base"].forEach(function (t) {
+    DATA[id].teams[t].forEach(function (c) { names[key(c.name)] = c.name; }); }); });
+  var chips = document.getElementById("pchips");
+  Object.keys(names).sort().forEach(function (k) {
+    var l = document.createElement("label"); l.className = "chip";
+    var cb = document.createElement("input"); cb.type = "checkbox"; cb.checked = true;
+    cb.onchange = function () { hidden[k] = !cb.checked; render(); };
+    var sw = document.createElement("i"); sw.className = "dot"; sw.style.background = COLORS[k] || "#888";
+    l.appendChild(cb); l.appendChild(sw); l.appendChild(document.createTextNode(names[k]));
+    chips.appendChild(l);
+  });
+
+  function valueAt(points, r, idx) {
+    var v = points[0][idx];
+    for (var i = 0; i < points.length; i++) { if (points[i][0] <= r) v = points[i][idx]; else break; }
+    return v;
+  }
+
+  function collect(sel) {
+    var out = [], notes = [], bad = [];
+    if (sel !== "__avg__") {
+      var d = DATA[sel];
+      ["cand", "base"].forEach(function (t) { d.teams[t].forEach(function (c) {
+        out.push({team: t, name: c.name, points: c.points, final: c.final, logged: c.logged, end: d.rounds});
+        if (!c.logged) notes.push((t === "cand" ? "Candidate " : "Baseline ") + c.name);
+        if (c.mismatch) bad.push((t === "cand" ? "Candidate " : "Baseline ") + c.name);
+      }); });
+      return {series: out, xmax: Math.max(d.rounds, 1), notes: notes, bad: bad};
+    }
+    ["cand", "base"].forEach(function (t) {
+      var groups = {};
+      ids.forEach(function (id) { DATA[id].teams[t].forEach(function (c) {
+        if (!c.logged) return;
+        (groups[key(c.name)] = groups[key(c.name)] || {name: c.name, list: []}).list.push(c);
+      }); });
+      Object.keys(groups).forEach(function (k) {
+        var g = groups[k], pts = [], last = null;
+        for (var r = 0; r <= maxRounds; r += 10) {
+          var row = [r];
+          for (var idx = 1; idx <= 3; idx++) {
+            var sum = 0; g.list.forEach(function (c) { sum += valueAt(c.points, r, idx); });
+            row.push(sum / g.list.length);
+          }
+          var sig = row.slice(1).join(",");
+          if (sig !== last) { pts.push(row); last = sig; }
+        }
+        var fin = [0, 1, 2].map(function (i) { var s = 0; g.list.forEach(function (c) { s += c.final[i]; }); return s / g.list.length; });
+        out.push({team: t, name: g.name, points: pts, final: fin, logged: true, end: maxRounds, n: g.list.length});
+      });
+    });
+    return {series: out, xmax: Math.max(maxRounds, 1), notes: [], bad: []};
+  }
+
+  function nice(v) { return Math.abs(v) >= 100 ? Math.round(v) : Math.round(v * 10) / 10; }
+
+  function chart(series, idx, xmax) {
+    var W = 360, H = 270, L = 48, R = 12, T = 12, B = 34;
+    var lo = Infinity, hi = -Infinity;
+    series.forEach(function (s) { s.points.forEach(function (p) { lo = Math.min(lo, p[idx]); hi = Math.max(hi, p[idx]); }); });
+    if (!isFinite(lo)) return "";
+    var pad = (hi - lo) * 0.06 || 1; lo -= pad; hi += pad;
+    var sx = function (v) { return L + v / xmax * (W - L - R); };
+    var sy = function (v) { return H - B - (v - lo) / (hi - lo) * (H - B - T); };
+    var g = "", i;
+    var raw = (hi - lo) / 4, mag = Math.pow(10, Math.floor(Math.log(raw) / Math.LN10)), nrm = raw / mag;
+    var step = (nrm <= 1 ? 1 : nrm <= 2 ? 2 : nrm <= 5 ? 5 : 10) * mag;
+    for (var yv = Math.ceil(lo / step) * step; yv <= hi + 1e-9; yv += step) {
+      g += '<line x1="' + L + '" y1="' + sy(yv).toFixed(1) + '" x2="' + (W - R) + '" y2="' + sy(yv).toFixed(1) + '" class="grid"/>';
+      g += '<text x="' + (L - 5) + '" y="' + (sy(yv) + 4).toFixed(1) + '" class="lbl" text-anchor="end">' + nice(yv) + '</text>';
+    }
+    for (i = 0; i <= 4; i++) {
+      var xv = xmax * i / 4;
+      g += '<text x="' + sx(xv).toFixed(1) + '" y="' + (H - B + 15) + '" class="lbl" text-anchor="' + (i === 4 ? "end" : "middle") + '">' + Math.round(xv) + '</text>';
+    }
+    g += '<text x="' + ((W + L) / 2) + '" y="' + (H - 4) + '" class="lbl" text-anchor="middle">round</text>';
+    series.forEach(function (s) {
+      var d = "";
+      s.points.forEach(function (p, j) {
+        var x = sx(Math.min(p[0], xmax)).toFixed(1), y = sy(p[idx]).toFixed(1);
+        d += j === 0 ? "M" + x + "," + y : "H" + x + "V" + y;
+      });
+      d += "H" + sx(Math.min(s.end, xmax)).toFixed(1);
+      var col = COLORS[key(s.name)] || "#888";
+      g += '<path d="' + d + '" fill="none" stroke="' + col + '" stroke-width="2.2" stroke-linejoin="round"' +
+           (s.team === "base" ? ' stroke-dasharray="6 4" opacity="0.85"' : "") + '><title>' +
+           (s.team === "cand" ? "candidate " : "baseline ") + s.name + ": final " + nice(s.final[idx - 1]) + '</title></path>';
+    });
+    return '<div><div class="sub" style="margin-left:6px"><b>' + STATS[idx - 1] + '</b></div>' +
+           '<svg viewBox="0 0 ' + W + ' ' + H + '" class="chart" style="max-width:370px">' + g + '</svg></div>';
+  }
+
+  function render() {
+    var sel = mSel.value, show = tSel.value;
+    var data = collect(sel);
+    var series = data.series.filter(function (s) {
+      return s.logged && !hidden[key(s.name)] && (show === "both" || show === s.team);
+    });
+    document.getElementById("pcharts").innerHTML = [1, 2, 3].map(function (i) { return chart(series, i, data.xmax); }).join("");
+    var note = "";
+    if (sel === "__avg__") note += "Averages use only the matches where that champion was drafted; finished matches keep their last value. ";
+    if (data.notes.length) note += "No purchase log for: " + data.notes.join(", ") + " (not drawn). ";
+    if (data.bad.length) note += "\u26a0 Rebuilt stats differ from the final inventory for: " + data.bad.join(", ") + " (log may be truncated). ";
+    document.getElementById("pnote").textContent = note;
+
+    var rows = {}, order = [];
+    data.series.forEach(function (s) {
+      var k = key(s.name);
+      if (!rows[k]) { rows[k] = {name: s.name}; order.push(k); }
+      rows[k][s.team] = s.final;
+    });
+    var f = function (a) { return a ? a.map(nice).join(" / ") : "\u2014"; };
+    var html = "<thead><tr><th>Champion</th><th>Candidate final (H / S / F)</th><th>Baseline final (H / S / F)</th></tr></thead><tbody>";
+    order.forEach(function (k) {
+      if (hidden[k]) return;
+      html += "<tr><td><i class='dot' style='background:" + (COLORS[k] || "#888") + "'></i>" + rows[k].name + "</td><td>" +
+              f(rows[k].cand) + "</td><td>" + f(rows[k].base) + "</td></tr>";
+    });
+    document.getElementById("ptable").innerHTML = html + "</tbody>";
+  }
+  mSel.onchange = render; tSel.onchange = render;
+  render();
+})();
+"""
+
+
+def progression_section(prog):
+    if not prog:
+        return ("<p class='note'>No progression data. Run the updated harness.py (it writes progression.json) "
+                "and keep it next to summary.csv.</p>")
+    data = json.dumps(prog, separators=(",", ":")).replace("</", "<\\/")
+    return ("""<div class="controls"><label>Match <select id="pmatch"></select></label>
+<label>Show <select id="pteam"></select></label></div>
+<p class="legend"><span><b>Solid</b> = candidate</span><span><b>dashed</b> = baseline</span></p>
+<div id="pchips" class="legend"></div><div id="pcharts" class="charts"></div>
+<p class="note" id="pnote"></p><div class="wrap"><table id="ptable"></table></div>
+<script>%s</script>""" % PROG_JS.replace("__DATA__", data))
+
+
+def build(rows, title, curves, prog=None):
     decided = [r for r in rows if r.get("win") is not None]
     wins = sum(r["win"] for r in decided)
     lo, hi = wilson(wins, len(decided))
@@ -419,6 +587,8 @@ def build(rows, title, curves):
 <h2>Candidate vs baseline gems</h2><p class="note">Above the diagonal = candidate tributed more. Dotted lines mark 1000 gems (the win threshold). Green = won, red = lost.</p>
 <div class="charts">%s</div>
 <h2>How fast each team reached 500 gems</h2><p class="note"><span class="legend"><span><i class="dot" style="background:var(--accent)"></i>candidate</span><span><i class="dot" style="background:var(--neutral)"></i>baseline</span></span> Further left is faster. “never” = did not get there.</p>%s
+<h2>How champions upgrade</h2><p class="note">Health, strength and focus over the match, rebuilt from each champion's purchases. Pick a match (or the average of all), and click champions to hide or show them.</p>
+%s
 <h2>Candidate gems over time</h2><p class="note">One faint line per match, bold = average (a finished match stays at its final value).</p>%s
 <h2>Everything else, averaged</h2><p class="note">Δ is the average of the per-match differences (candidate minus baseline). Colour shows whether that direction is good; metrics with no clear direction stay grey.</p>
 <div class="wrap">%s</div>
@@ -427,6 +597,7 @@ def build(rows, title, curves):
         "".join("<li>%s</li>" % f for f in findings(rows)), TIGHT, TIMEOUT_ROUNDS,
         table_maps(rows), chart_gem_diff(rows),
         "<div>%s</div>" % chart_scatter(rows), speed or "<p class='note'>No data.</p>",
+        progression_section(prog),
         chart_curves(curves) or "<p class='note'>Put gems_over_time.csv next to summary.csv to see this chart.</p>",
         table_metrics(rows))
 
@@ -440,7 +611,9 @@ def main():
     src = Path(args.summary)
     rows = load(src)
     out = Path(args.out) if args.out else src.with_name("report.html")
-    out.write_text(build(rows, args.title, read_curves(src.with_name("gems_over_time.csv"))), encoding="utf-8")
+    prog_path = src.with_name("progression.json")
+    prog = json.loads(prog_path.read_text()) if prog_path.exists() else None
+    out.write_text(build(rows, args.title, read_curves(src.with_name("gems_over_time.csv")), prog), encoding="utf-8")
     print("wrote", out)
 
 
