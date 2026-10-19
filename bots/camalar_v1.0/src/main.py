@@ -12,6 +12,7 @@ from bots.champs.vesper_vale import Vesper_vale
 from bots.champs.prism import Prism
 from bots.champs.marcella import Marcella
 from bots.champs.willow import Willow
+from bots.champs.varg import Varg
 
 CT = cambc.ChampionType
 
@@ -27,7 +28,8 @@ BOT_CLASSES = {
     CT.VESPER_VALE: Vesper_vale,
     CT.PRISM: Prism,
     CT.MARCELLA: Marcella,
-    CT.WILLOW: Willow
+    CT.WILLOW: Willow,
+    CT.VARG: Varg,
 }
 
 
