@@ -13,3 +13,7 @@ backup/
 
 __pycache__/
 *.zip
+
+results/
+*.html
+tune_*

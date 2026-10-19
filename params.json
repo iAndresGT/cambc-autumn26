@@ -1,0 +1,809 @@
+{
+ "constraints": [
+  "WAIT_MIN_RATIO <= START_RATIO",
+  "CONTINUE_RATIO <= BASE_RATIO"
+ ],
+ "params": {
+  "camp_fight.START_RATIO": {
+   "file": "src/bots/camp_fight.py",
+   "name": "START_RATIO",
+   "default": 1.0,
+   "type": "float",
+   "min": 0.5,
+   "max": 1.5,
+   "enabled": true
+  },
+  "camp_fight.AWAKE_RATIO": {
+   "file": "src/bots/camp_fight.py",
+   "name": "AWAKE_RATIO",
+   "default": 0.55,
+   "type": "float",
+   "min": 0.275,
+   "max": 0.8250000000000001,
+   "enabled": true
+  },
+  "camp_fight.APPROACH_START": {
+   "file": "src/bots/camp_fight.py",
+   "name": "APPROACH_START",
+   "default": 4,
+   "type": "int",
+   "min": 2,
+   "max": 6,
+   "enabled": true
+  },
+  "camp_fight.APPROACH_FIGHT": {
+   "file": "src/bots/camp_fight.py",
+   "name": "APPROACH_FIGHT",
+   "default": 9,
+   "type": "int",
+   "min": 4,
+   "max": 14,
+   "enabled": true
+  },
+  "camp_fight.FINISH_TURNS": {
+   "file": "src/bots/camp_fight.py",
+   "name": "FINISH_TURNS",
+   "default": 5,
+   "type": "int",
+   "min": 2,
+   "max": 8,
+   "enabled": true
+  },
+  "camp_fight.FINISH_MARGIN": {
+   "file": "src/bots/camp_fight.py",
+   "name": "FINISH_MARGIN",
+   "default": 0.85,
+   "type": "float",
+   "min": 0.425,
+   "max": 1.275,
+   "enabled": true
+  },
+  "camp_fight.WAIT_RELAX_PER_TURN": {
+   "file": "src/bots/camp_fight.py",
+   "name": "WAIT_RELAX_PER_TURN",
+   "default": 0.02,
+   "type": "float",
+   "min": 0.01,
+   "max": 0.03,
+   "enabled": true
+  },
+  "camp_fight.WAIT_MIN_RATIO": {
+   "file": "src/bots/camp_fight.py",
+   "name": "WAIT_MIN_RATIO",
+   "default": 0.75,
+   "type": "float",
+   "min": 0.375,
+   "max": 1.125,
+   "enabled": true
+  },
+  "camp_fight.WAIT_REPLAN_TURNS": {
+   "file": "src/bots/camp_fight.py",
+   "name": "WAIT_REPLAN_TURNS",
+   "default": 30,
+   "type": "int",
+   "min": 15,
+   "max": 45,
+   "enabled": true
+  },
+  "camp_fight.RETREAT_FRACTION": {
+   "file": "src/bots/camp_fight.py",
+   "name": "RETREAT_FRACTION",
+   "default": 0.3,
+   "type": "float",
+   "min": 0.15,
+   "max": 0.44999999999999996,
+   "enabled": true
+  },
+  "camp_fight.FUEL_RESERVE": {
+   "file": "src/bots/camp_fight.py",
+   "name": "FUEL_RESERVE",
+   "default": 2000000,
+   "type": "int",
+   "min": 1000000,
+   "max": 3000000,
+   "enabled": false
+  },
+  "camp_fight.CAPTURE_STALE": {
+   "file": "src/bots/camp_fight.py",
+   "name": "CAPTURE_STALE",
+   "default": 20,
+   "type": "int",
+   "min": 10,
+   "max": 30,
+   "enabled": true
+  },
+  "camp_fight.CAPTURE_TIMEOUT": {
+   "file": "src/bots/camp_fight.py",
+   "name": "CAPTURE_TIMEOUT",
+   "default": 60,
+   "type": "int",
+   "min": 30,
+   "max": 90,
+   "enabled": true
+  },
+  "camp_fight.RESPAWN_GRACE": {
+   "file": "src/bots/camp_fight.py",
+   "name": "RESPAWN_GRACE",
+   "default": 2,
+   "type": "int",
+   "min": 1,
+   "max": 3,
+   "enabled": true
+  },
+  "camp_fight.IDLE_RECALL_TURNS": {
+   "file": "src/bots/camp_fight.py",
+   "name": "IDLE_RECALL_TURNS",
+   "default": 4,
+   "type": "int",
+   "min": 2,
+   "max": 6,
+   "enabled": true
+  },
+  "camp_fight.REPLAN_COOLDOWN": {
+   "file": "src/bots/camp_fight.py",
+   "name": "REPLAN_COOLDOWN",
+   "default": 50,
+   "type": "int",
+   "min": 25,
+   "max": 75,
+   "enabled": true
+  },
+  "camp_fight.REPLAN_SIGHT_DIST": {
+   "file": "src/bots/camp_fight.py",
+   "name": "REPLAN_SIGHT_DIST",
+   "default": 12,
+   "type": "int",
+   "min": 6,
+   "max": 18,
+   "enabled": true
+  },
+  "camp_fight.REPLAN_FAR_DIST": {
+   "file": "src/bots/camp_fight.py",
+   "name": "REPLAN_FAR_DIST",
+   "default": 20,
+   "type": "int",
+   "min": 10,
+   "max": 30,
+   "enabled": true
+  },
+  "camp_fight.MILESTONE_GOLD": {
+   "file": "src/bots/camp_fight.py",
+   "name": "MILESTONE_GOLD",
+   "default": 150,
+   "type": "int",
+   "min": 75,
+   "max": 225,
+   "enabled": true
+  },
+  "camp_fight.STALL_TURNS": {
+   "file": "src/bots/camp_fight.py",
+   "name": "STALL_TURNS",
+   "default": 5,
+   "type": "int",
+   "min": 2,
+   "max": 8,
+   "enabled": true
+  },
+  "camp_fight.STANDOFF_TURNS": {
+   "file": "src/bots/camp_fight.py",
+   "name": "STANDOFF_TURNS",
+   "default": 4,
+   "type": "int",
+   "min": 2,
+   "max": 6,
+   "enabled": true
+  },
+  "camp_fight.NODE_STALE_DIST": {
+   "file": "src/bots/camp_fight.py",
+   "name": "NODE_STALE_DIST",
+   "default": 10,
+   "type": "int",
+   "min": 5,
+   "max": 15,
+   "enabled": true
+  },
+  "camp_fight.ENEMY_RECALL_PAD": {
+   "file": "src/bots/camp_fight.py",
+   "name": "ENEMY_RECALL_PAD",
+   "default": 3,
+   "type": "int",
+   "min": 2,
+   "max": 4,
+   "enabled": true
+  },
+  "camp_fight.ENEMY_CANCEL_PAD": {
+   "file": "src/bots/camp_fight.py",
+   "name": "ENEMY_CANCEL_PAD",
+   "default": 2,
+   "type": "int",
+   "min": 1,
+   "max": 3,
+   "enabled": true
+  },
+  "camp_fight.AWAKE_ROUNDS": {
+   "file": "src/bots/camp_fight.py",
+   "name": "AWAKE_ROUNDS",
+   "default": 3,
+   "type": "int",
+   "min": 2,
+   "max": 4,
+   "enabled": true
+  },
+  "camp_fight.TRIBUTE_ENEMY_REACH": {
+   "file": "src/bots/camp_fight.py",
+   "name": "TRIBUTE_ENEMY_REACH",
+   "default": 5,
+   "type": "int",
+   "min": 2,
+   "max": 8,
+   "enabled": true
+  },
+  "common.MAX_BODIES": {
+   "file": "src/bots/common.py",
+   "name": "MAX_BODIES",
+   "default": 6,
+   "type": "int",
+   "min": 3,
+   "max": 9,
+   "enabled": false
+  },
+  "common.ARRIVED_BYTE": {
+   "file": "src/bots/common.py",
+   "name": "ARRIVED_BYTE",
+   "default": 0,
+   "type": "int",
+   "min": 0,
+   "max": 1,
+   "enabled": false
+  },
+  "common.DEAD_BYTE": {
+   "file": "src/bots/common.py",
+   "name": "DEAD_BYTE",
+   "default": 1,
+   "type": "int",
+   "min": 0,
+   "max": 2,
+   "enabled": false
+  },
+  "common.MILESTONES_BYTE": {
+   "file": "src/bots/common.py",
+   "name": "MILESTONES_BYTE",
+   "default": 2,
+   "type": "int",
+   "min": 1,
+   "max": 3,
+   "enabled": false
+  },
+  "common.UNSYNC_BYTE": {
+   "file": "src/bots/common.py",
+   "name": "UNSYNC_BYTE",
+   "default": 3,
+   "type": "int",
+   "min": 2,
+   "max": 4,
+   "enabled": false
+  },
+  "common.TARGET_ID_BYTE": {
+   "file": "src/bots/common.py",
+   "name": "TARGET_ID_BYTE",
+   "default": 4,
+   "type": "int",
+   "min": 2,
+   "max": 6,
+   "enabled": false
+  },
+  "common.CAPTURE_ID_BYTE": {
+   "file": "src/bots/common.py",
+   "name": "CAPTURE_ID_BYTE",
+   "default": 5,
+   "type": "int",
+   "min": 2,
+   "max": 8,
+   "enabled": false
+  },
+  "common.CAPTURER_BYTE": {
+   "file": "src/bots/common.py",
+   "name": "CAPTURER_BYTE",
+   "default": 6,
+   "type": "int",
+   "min": 3,
+   "max": 9,
+   "enabled": false
+  },
+  "common.HUNT_ZONE_BYTE": {
+   "file": "src/bots/common.py",
+   "name": "HUNT_ZONE_BYTE",
+   "default": 7,
+   "type": "int",
+   "min": 4,
+   "max": 10,
+   "enabled": false
+  },
+  "common.REPLAN_REQUEST_BIT": {
+   "file": "src/bots/common.py",
+   "name": "REPLAN_REQUEST_BIT",
+   "default": 128,
+   "type": "int",
+   "min": 64,
+   "max": 192,
+   "enabled": false
+  },
+  "common.REPLANNED_BIT": {
+   "file": "src/bots/common.py",
+   "name": "REPLANNED_BIT",
+   "default": 64,
+   "type": "int",
+   "min": 32,
+   "max": 96,
+   "enabled": false
+  },
+  "common.ENEMY_BASE_RADIUS": {
+   "file": "src/bots/common.py",
+   "name": "ENEMY_BASE_RADIUS",
+   "default": 8,
+   "type": "int",
+   "min": 4,
+   "max": 12,
+   "enabled": true
+  },
+  "common.NONE": {
+   "file": "src/bots/common.py",
+   "name": "NONE",
+   "default": 255,
+   "type": "int",
+   "min": 128,
+   "max": 382,
+   "enabled": false
+  },
+  "common.FIELD_NEAR": {
+   "file": "src/bots/common.py",
+   "name": "FIELD_NEAR",
+   "default": 8,
+   "type": "int",
+   "min": 4,
+   "max": 12,
+   "enabled": true
+  },
+  "common.FIELD_TTL": {
+   "file": "src/bots/common.py",
+   "name": "FIELD_TTL",
+   "default": 25,
+   "type": "int",
+   "min": 12,
+   "max": 38,
+   "enabled": true
+  },
+  "helper.OBSERVE_EVERY": {
+   "file": "src/bots/helper.py",
+   "name": "OBSERVE_EVERY",
+   "default": 6,
+   "type": "int",
+   "min": 3,
+   "max": 9,
+   "enabled": true
+  },
+  "helper.ALLY_STALE": {
+   "file": "src/bots/helper.py",
+   "name": "ALLY_STALE",
+   "default": 12,
+   "type": "int",
+   "min": 6,
+   "max": 18,
+   "enabled": true
+  },
+  "helper.SAVE_WAIT_TURNS": {
+   "file": "src/bots/helper.py",
+   "name": "SAVE_WAIT_TURNS",
+   "default": 6,
+   "type": "int",
+   "min": 3,
+   "max": 9,
+   "enabled": true
+  },
+  "helper.GEM_THRESHOLD": {
+   "file": "src/bots/helper.py",
+   "name": "GEM_THRESHOLD",
+   "default": 30,
+   "type": "int",
+   "min": 15,
+   "max": 45,
+   "enabled": true
+  },
+  "helper.DANGER_FLOOR": {
+   "file": "src/bots/helper.py",
+   "name": "DANGER_FLOOR",
+   "default": 0.05,
+   "type": "float",
+   "min": 0.025,
+   "max": 0.07500000000000001,
+   "enabled": true
+  },
+  "helper.SAVE_SCORE_THRESHOLD": {
+   "file": "src/bots/helper.py",
+   "name": "SAVE_SCORE_THRESHOLD",
+   "default": 0.1,
+   "type": "float",
+   "min": 0.05,
+   "max": 0.15000000000000002,
+   "enabled": true
+  },
+  "helper.FORCE_ALTAR_DISTANCE": {
+   "file": "src/bots/helper.py",
+   "name": "FORCE_ALTAR_DISTANCE",
+   "default": 5,
+   "type": "int",
+   "min": 2,
+   "max": 8,
+   "enabled": true
+  },
+  "hunt.ENGAGE_RADIUS": {
+   "file": "src/bots/hunt.py",
+   "name": "ENGAGE_RADIUS",
+   "default": 7,
+   "type": "int",
+   "min": 4,
+   "max": 10,
+   "enabled": true
+  },
+  "hunt.ALLY_RADIUS": {
+   "file": "src/bots/hunt.py",
+   "name": "ALLY_RADIUS",
+   "default": 10,
+   "type": "int",
+   "min": 5,
+   "max": 15,
+   "enabled": true
+  },
+  "hunt.BASE_RATIO": {
+   "file": "src/bots/hunt.py",
+   "name": "BASE_RATIO",
+   "default": 0.8,
+   "type": "float",
+   "min": 0.4,
+   "max": 1.2000000000000002,
+   "enabled": true
+  },
+  "hunt.CONTINUE_RATIO": {
+   "file": "src/bots/hunt.py",
+   "name": "CONTINUE_RATIO",
+   "default": 0.6,
+   "type": "float",
+   "min": 0.3,
+   "max": 0.8999999999999999,
+   "enabled": true
+  },
+  "hunt.PANIC_HEALTH": {
+   "file": "src/bots/hunt.py",
+   "name": "PANIC_HEALTH",
+   "default": 0.25,
+   "type": "float",
+   "min": 0.125,
+   "max": 0.375,
+   "enabled": true
+  },
+  "hunt.DANGER_PAD": {
+   "file": "src/bots/hunt.py",
+   "name": "DANGER_PAD",
+   "default": 2,
+   "type": "int",
+   "min": 1,
+   "max": 3,
+   "enabled": true
+  },
+  "hunt.JOIN_MIN_HEALTH": {
+   "file": "src/bots/hunt.py",
+   "name": "JOIN_MIN_HEALTH",
+   "default": 0.5,
+   "type": "float",
+   "min": 0.25,
+   "max": 0.75,
+   "enabled": true
+  },
+  "hunt.JOIN_MAX_GEMS": {
+   "file": "src/bots/hunt.py",
+   "name": "JOIN_MAX_GEMS",
+   "default": 30,
+   "type": "int",
+   "min": 15,
+   "max": 45,
+   "enabled": true
+  },
+  "hunt.JOIN_MAX_DIST": {
+   "file": "src/bots/hunt.py",
+   "name": "JOIN_MAX_DIST",
+   "default": 18,
+   "type": "int",
+   "min": 9,
+   "max": 27,
+   "enabled": true
+  },
+  "hunt.JOIN_TIMEOUT": {
+   "file": "src/bots/hunt.py",
+   "name": "JOIN_TIMEOUT",
+   "default": 15,
+   "type": "int",
+   "min": 8,
+   "max": 22,
+   "enabled": true
+  },
+  "hunt.JOIN_QUIET_TURNS": {
+   "file": "src/bots/hunt.py",
+   "name": "JOIN_QUIET_TURNS",
+   "default": 2,
+   "type": "int",
+   "min": 1,
+   "max": 3,
+   "enabled": true
+  },
+  "hunt.FIGHT_CHASE_TURNS": {
+   "file": "src/bots/hunt.py",
+   "name": "FIGHT_CHASE_TURNS",
+   "default": 3,
+   "type": "int",
+   "min": 2,
+   "max": 4,
+   "enabled": true
+  },
+  "hunt.REJOIN_HEALTH": {
+   "file": "src/bots/hunt.py",
+   "name": "REJOIN_HEALTH",
+   "default": 0.5,
+   "type": "float",
+   "min": 0.25,
+   "max": 0.75,
+   "enabled": true
+  },
+  "hunt.RETREAT_REJOIN_HEALTH": {
+   "file": "src/bots/hunt.py",
+   "name": "RETREAT_REJOIN_HEALTH",
+   "default": 0.6,
+   "type": "float",
+   "min": 0.3,
+   "max": 0.8999999999999999,
+   "enabled": true
+  },
+  "hunt.RETREAT_QUIET_TURNS": {
+   "file": "src/bots/hunt.py",
+   "name": "RETREAT_QUIET_TURNS",
+   "default": 2,
+   "type": "int",
+   "min": 1,
+   "max": 3,
+   "enabled": true
+  },
+  "hunt.RECALL_MIN_DIST": {
+   "file": "src/bots/hunt.py",
+   "name": "RECALL_MIN_DIST",
+   "default": 5,
+   "type": "int",
+   "min": 2,
+   "max": 8,
+   "enabled": true
+  },
+  "hunt.PARTNER_GRACE": {
+   "file": "src/bots/hunt.py",
+   "name": "PARTNER_GRACE",
+   "default": 3,
+   "type": "int",
+   "min": 2,
+   "max": 4,
+   "enabled": true
+  },
+  "hunt.FIGHT_COMMIT": {
+   "file": "src/bots/hunt.py",
+   "name": "FIGHT_COMMIT",
+   "default": 3,
+   "type": "int",
+   "min": 2,
+   "max": 4,
+   "enabled": true
+  },
+  "hunt.RETREAT_COMMIT": {
+   "file": "src/bots/hunt.py",
+   "name": "RETREAT_COMMIT",
+   "default": 4,
+   "type": "int",
+   "min": 2,
+   "max": 6,
+   "enabled": true
+  },
+  "hunt.RETREAT_EXIT_MULT": {
+   "file": "src/bots/hunt.py",
+   "name": "RETREAT_EXIT_MULT",
+   "default": 1.25,
+   "type": "float",
+   "min": 0.625,
+   "max": 1.875,
+   "enabled": true
+  },
+  "hunt.BASE_HARD_RADIUS": {
+   "file": "src/bots/hunt.py",
+   "name": "BASE_HARD_RADIUS",
+   "default": 8,
+   "type": "int",
+   "min": 4,
+   "max": 12,
+   "enabled": true
+  },
+  "hunt.HARD_BASE_OVERRIDE": {
+   "file": "src/bots/hunt.py",
+   "name": "HARD_BASE_OVERRIDE",
+   "default": 2.5,
+   "type": "float",
+   "min": 1.25,
+   "max": 3.75,
+   "enabled": true
+  },
+  "hunt.BASE_START_RADIUS": {
+   "file": "src/bots/hunt.py",
+   "name": "BASE_START_RADIUS",
+   "default": 16,
+   "type": "int",
+   "min": 8,
+   "max": 24,
+   "enabled": true
+  },
+  "hunt.NEAR_BASE_START_MULT": {
+   "file": "src/bots/hunt.py",
+   "name": "NEAR_BASE_START_MULT",
+   "default": 1.6,
+   "type": "float",
+   "min": 0.8,
+   "max": 2.4000000000000004,
+   "enabled": true
+  },
+  "hunt.DECISION_RESET": {
+   "file": "src/bots/hunt.py",
+   "name": "DECISION_RESET",
+   "default": 6,
+   "type": "int",
+   "min": 3,
+   "max": 9,
+   "enabled": true
+  },
+  "hunt.ENEMY_MEMORY": {
+   "file": "src/bots/hunt.py",
+   "name": "ENEMY_MEMORY",
+   "default": 8,
+   "type": "int",
+   "min": 4,
+   "max": 12,
+   "enabled": true
+  },
+  "hunt.MEMORY_RADIUS": {
+   "file": "src/bots/hunt.py",
+   "name": "MEMORY_RADIUS",
+   "default": 12,
+   "type": "int",
+   "min": 6,
+   "max": 18,
+   "enabled": true
+  },
+  "hunt.RANGED_CHASE_TURNS": {
+   "file": "src/bots/hunt.py",
+   "name": "RANGED_CHASE_TURNS",
+   "default": 1,
+   "type": "int",
+   "min": 0,
+   "max": 2,
+   "enabled": true
+  },
+  "hunt.REJOIN_COOLDOWN": {
+   "file": "src/bots/hunt.py",
+   "name": "REJOIN_COOLDOWN",
+   "default": 6,
+   "type": "int",
+   "min": 3,
+   "max": 9,
+   "enabled": true
+  },
+  "hunt.HELP_RADIUS": {
+   "file": "src/bots/hunt.py",
+   "name": "HELP_RADIUS",
+   "default": 16,
+   "type": "int",
+   "min": 8,
+   "max": 24,
+   "enabled": true
+  },
+  "hunt.ALLY_MEMORY": {
+   "file": "src/bots/hunt.py",
+   "name": "ALLY_MEMORY",
+   "default": 40,
+   "type": "int",
+   "min": 20,
+   "max": 60,
+   "enabled": true
+  },
+  "hunt.ENEMY_GHOST_WEIGHT": {
+   "file": "src/bots/hunt.py",
+   "name": "ENEMY_GHOST_WEIGHT",
+   "default": 0.0,
+   "type": "float",
+   "min": 0.0,
+   "max": 0.0,
+   "enabled": false
+  },
+  "hunt.GHOST_WEIGHT": {
+   "file": "src/bots/hunt.py",
+   "name": "GHOST_WEIGHT",
+   "default": 0.85,
+   "type": "float",
+   "min": 0.425,
+   "max": 1.275,
+   "enabled": true
+  },
+  "hunt.CALL_PATIENCE": {
+   "file": "src/bots/hunt.py",
+   "name": "CALL_PATIENCE",
+   "default": 8,
+   "type": "int",
+   "min": 4,
+   "max": 12,
+   "enabled": true
+  },
+  "hunt.KITE_HOME_WEIGHT": {
+   "file": "src/bots/hunt.py",
+   "name": "KITE_HOME_WEIGHT",
+   "default": 0.2,
+   "type": "float",
+   "min": 0.1,
+   "max": 0.30000000000000004,
+   "enabled": true
+  },
+  "hunt.RALLY_WEIGHT": {
+   "file": "src/bots/hunt.py",
+   "name": "RALLY_WEIGHT",
+   "default": 1.0,
+   "type": "float",
+   "min": 0.5,
+   "max": 1.5,
+   "enabled": true
+  },
+  "draft.GOLD_PRIORITY": {
+   "file": "src/drafting/draft.py",
+   "name": "GOLD_PRIORITY",
+   "default": 0.4,
+   "type": "float",
+   "min": 0.2,
+   "max": 0.6000000000000001,
+   "enabled": true
+  },
+  "draft.VALUE_PRIORITY": {
+   "file": "src/drafting/draft.py",
+   "name": "VALUE_PRIORITY",
+   "default": 1.5,
+   "type": "float",
+   "min": 0.75,
+   "max": 2.25,
+   "enabled": true
+  },
+  "draft.GEM_CLUSTER_PRIORITY": {
+   "file": "src/drafting/draft.py",
+   "name": "GEM_CLUSTER_PRIORITY",
+   "default": 0.9,
+   "type": "float",
+   "min": 0.45,
+   "max": 1.35,
+   "enabled": true
+  },
+  "draft.GOLD_ONLY_VALUE": {
+   "file": "src/drafting/draft.py",
+   "name": "GOLD_ONLY_VALUE",
+   "default": 0.001,
+   "type": "float",
+   "min": 0.0005,
+   "max": 0.0015,
+   "enabled": true
+  },
+  "draft.FUEL_RESERVE": {
+   "file": "src/drafting/draft.py",
+   "name": "FUEL_RESERVE",
+   "default": 3000000,
+   "type": "int",
+   "min": 1500000,
+   "max": 4500000,
+   "enabled": false
+  }
+ }
+}
