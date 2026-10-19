@@ -388,7 +388,7 @@ def main():
     common.add_argument("--bot", required=True, help="bot dir to tune (in the project root)")
     common.add_argument("--project", default=".")
     common.add_argument("--params", default="params.json")
-    d = sub.add_parser("discover", parents=[common])
+    #d = sub.add_parser("discover", parents=[common])
     for name in ("screen", "climb", "validate"):
         p = sub.add_parser(name, parents=[common])
         p.add_argument("--opponent", required=True, help="fixed opponent bot dir")
