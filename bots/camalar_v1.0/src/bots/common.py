@@ -25,7 +25,7 @@ ROSTER = [
 ]
 
 # Who captures first, best first. Champions not in the squad are skipped.
-CAPTURE_PRIORITY = [CT.REN, CT.ISSAC, CT.TAVI, CT.RYTH, CT.STELLAR, CT.CASSI]
+CAPTURE_PRIORITY = [CT.REN, CT.VENDETTA, CT.ISSAC, CT.TAVI, CT.RYTH, CT.STELLAR, CT.CASSI]
 
 SQUAD = []       # filled in place, NEVER rebound (other modules import this list object)
 MAX_BODIES = 6   # one bit per champion; bits 6-7 of the DEAD/MILESTONES/UNSYNC bytes hold AWAY flags
