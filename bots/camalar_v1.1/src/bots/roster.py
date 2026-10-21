@@ -197,7 +197,7 @@ FORCED = ("HEART_OF_RUIN", "REN", "STELLAR", "RYTH", "MARCELLA")      # experime
 # composition bonuses (below) are large enough to swap the 3rd–5th pick, not
 # to drop the duo on a normal map.
 BASE_SCORE = {
-    CD.CASSI_AND_ISSAC: 10.0,
+    CD.CASSI_AND_ISSAC: 6,
     CD.STELLAR: 6.6,
     CD.REN: 6.1,
     CD.RYTH: 5.7,
@@ -205,7 +205,7 @@ BASE_SCORE = {
     CD.VENDETTA: 5.1,
     CD.VARG: 4.9,
     CD.MARCELLA: 4.7,
-    CD.HEART_OF_RUIN: 4.6,
+    CD.HEART_OF_RUIN: 10,
     CD.PRISM: 4.1,
     CD.VESPER_VALE: 3.7,
     CD.WILLOW: 3.1,
