@@ -191,7 +191,7 @@ def aggro_biases():
 
 # --------------------------------------------------------------------- draft
 
-FORCED = ("HEART_OF_RUIN", "REN", "STELLAR", "RYTH", "MARCELLA")      # experiments only: ChampionDraft names (strings) drafted in this order, e.g. ("TAVI",)
+FORCED = ("HEART_OF_RUIN", "VESPER_VALE", "RYTH", "MARCELLA", "VENDETTA")      # experiments only: ChampionDraft names (strings) drafted in this order, e.g. ("TAVI",)
 
 # Intrinsic pick value. Cassi & Issac is priced as two bodies. Map tags and
 # composition bonuses (below) are large enough to swap the 3rd–5th pick, not

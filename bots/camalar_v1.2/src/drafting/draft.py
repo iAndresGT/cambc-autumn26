@@ -3,20 +3,17 @@ from drafting import lookup_codec
 
 # Native building blocks: map() over these runs whole rows without Python bytecode.
 from operator import itemgetter
-from bots.helper import log
-from bots.common import ROSTER
 from bots import roster
+from bots import dashmap
 
-# Draft order comes from the roster, so the two can never drift apart.
-PRIORITY = [d for d, _ in ROSTER]
 
 # Configuration of the priority score of camp destinations (Lookup Table 1).
 GOLD_PRIORITY = 0.4
 VALUE_PRIORITY = 1.5
 GEM_CLUSTER_PRIORITY = 0.9
-# Gold-only camp priority is GOLD_ONLY_VALUE * gold / distance; the combat
-# advantage factor is applied later by the camp scoring functions.
-GOLD_ONLY_VALUE = 0.4
+# Camp groups made only of gold clusters have this fixed value in Lookup Table 1
+# (score = GOLD_ONLY_VALUE / dist), instead of the gems/gold formula.
+GOLD_ONLY_VALUE = 0.001
 GOLD_CLUSTER = cambc.CampType.GOLD_CLUSTER
 GOLEM = cambc.CampType.GOLEM
 MONOLITH = cambc.CampType.MONOLITH
@@ -25,7 +22,7 @@ BIG_HEALTH = 4500          # Golem 5k / Monolith 20k; elk is 2.4k
 # Fuel left that the table building must never touch: the champion pick (and
 # the memory submit) happen after it, and a draft that runs out of fuel without
 # picking gets random champions.
-FUEL_RESERVE = 3000000
+FUEL_RESERVE = 600000
 
 # Use the map symmetry to skip searches whose result is the mirror image of one
 # already done (False = search everything, as camalar_v0.0 does).
@@ -41,9 +38,19 @@ _prepared = False
 
 # Distances are stored as bytes straight away (see lookup_codec).
 UNREACHABLE = lookup_codec.INF_BYTE
+# NIBBLE stores every distance >= 39 as the same code (45), so the pair searches can stop at 39
+# steps. Unreached-but-reachable entries become 254 (-> that code); truly unreachable stay 255.
+NIBBLE_CAP = 39
+_CAP_TABLE = bytes(range(255)) + b"\xfe"
+_ALTAR_ID = bytes([1]) * 255 + b"\x00"       # reachable -> altar id 1, 255 -> 0
 MAX_DIST = lookup_codec.MAX_DIST
 
 _fuel_marks = []
+
+
+def log(*args):
+    """Draft logger (no import of the gameplay stack, which costs fuel)."""
+    print("[DRAFT]", *args, flush=True)
 # One buffer reused by every _bfs() result (u16 per tile): a result is only valid
 # until the next _bfs() call.
 _row_buffer = None                          # allocated by the first _bfs()
@@ -69,28 +76,6 @@ def _mark(name):
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-def _altar_groups(gm):
-    """Connected (8-neighbour) groups of altar tiles as (first tile (x, y), Bitboard).
-
-    Groups are ordered by their first tile in row-major order (y, x), so the
-    altar IDs (A1, A2, ...) are deterministic for a given map.
-
-    The flood fill runs natively: reachable_tiles treats its board as walls, so
-    on the inverted altar mask it walks through altar tiles only.
-    """
-    altars = gm.altars()
-    not_altars = ~altars
-    remaining = altars.copy()
-    steps = gm.width() * gm.height()
-    groups = []
-    while not remaining.is_empty():
-        origin = remaining.positions()[0]  # row-major: first tile of the group
-        component = not_altars.reachable_tiles(origin, steps)
-        component.set(origin)
-        groups.append(((origin.x, origin.y), component))
-        remaining &= ~component
-    return groups
 
 
 def _dilate(board):
@@ -188,16 +173,6 @@ def _mirror_camps(tiles, width, height, flips):
     return None
 
 
-def _mirror_altars(altars, components, width, height, flips):
-    """Index of the mirror image of every altar, or None if any altar has none."""
-    mirror = []
-    for node in altars:
-        x, y = node["coords"]
-        index = _mirror_tile(y * width + x, width, height, flips)
-        point = cambc.Vec2(index % width, index // width)
-        mirror.append(next((j for j, c in enumerate(components) if c.is_set(point)), -1))
-    return mirror if _is_involution(mirror) else None
-
 
 # ---------------------------------------------------------------------------
 # Distances
@@ -208,6 +183,16 @@ def _mirror_altars(altars, components, width, height, flips):
 # distance, and 255 (65535 & 255) means unreached. The buffer is kept as bytes
 # and read at the low byte positions (2 * tile index), which avoids touching
 # every tile.
+
+def _uncap(part, start, dead):
+    """Capped search result -> distances: 255 (not reached within the cap) becomes 254 except on
+    the slots no search can ever reach (`dead`)."""
+    out = bytearray(part.translate(_CAP_TABLE))
+    for s in dead:
+        if s >= start:
+            out[s - start] = UNREACHABLE
+    return out
+
 
 def _bfs(impassable, roots, destinations, max_distance=MAX_DIST):
     """Distance buffer from `roots` around `impassable` tiles (u16 per tile).
@@ -294,18 +279,6 @@ class _CampReader:
         return acc.to_bytes(2 * count, "little")[start * 2::2]
 
 
-def _lane_min32(a, b, ones, high):
-    """Entry-wise min of two integers with one 32-bit lane (value < 65536) per entry."""
-    gt = ((((a | high) - b - ones) >> 16)) & ones     # 1 where a > b
-    return a ^ ((a ^ b) & (gt * 0xFFFF))
-
-
-def _altar_keys(dist, altar_id):
-    """32-bit lanes of key = distance * 256 + altar id, for every entry of `dist`."""
-    wide = bytearray(4 * len(dist))
-    wide[1::4] = dist
-    wide[0::4] = bytes([altar_id]) * len(dist)
-    return int.from_bytes(wide, "little")
 
 
 # ---------------------------------------------------------------------------
@@ -349,24 +322,40 @@ def build_lookup_tables():
     # handle, int(group), is its stable id (identical in both tables).
     camp_stats = {}
     design = {}
+    composition = {}
+    values = []                     # loot value per camp (gems + 0.35 gold), for the island share
     for group in gm.camp_groups():
         gid = int(group)
-        health, damage, gold_only, n_camps, big = _camp_group_stats(group, design)
+        gems = group.gem_value()
+        gold = group.gold_value()
+        # (gems, gold, monsters) identifies the composition of a group (checked for up to 8
+        # monsters: no two compositions share it), so each distinct group is inspected once:
+        # group.camps() / kind() cost far more fuel than a dict lookup.
+        n_camps = len(group)
+        key = (gems, gold, n_camps)
+        stats = composition.get(key) if n_camps <= 8 else None
+        if stats is None:
+            stats = _camp_group_stats(group, design)
+            if n_camps <= 8:
+                composition[key] = stats
+        health, damage, gold_only, n_camps, big = stats
         nodes.append({"label": "M%d" % gid, "type": "camp", "id": gid,
                       "tiles": group.spawn_tiles(),
-                      "gems": group.gem_value(), "gold": group.gold_value(),
+                      "gems": gems, "gold": gold,
                       "gold_only": gold_only, "n_camps": n_camps, "big": big})
         camp_stats[gid] = {"id": gid, "coords": None, "health": health, "damage": damage}
+        values.append(gems + 0.35 * gold)
 
     _mark("camps")
 
-    # Altars: connected altar tiles form one node.
-    components = []                        # the altar tiles themselves (for the mirror matching)
-    for n, (coords, component) in enumerate(_altar_groups(gm), start=1):
-        components.append(component)
-        nodes.append({"label": "A%d" % n, "type": "altar", "id": n,
-                      "coords": coords,
-                      "tiles": _altar_access_tiles(component, impassable)})
+    # Altars: ONE node for all of them. The bots only ever walk to any tile next to any altar,
+    # so which altar is nearest never matters, and a single search from every altar tile at once
+    # replaces one search per altar (see the nearest-altar stage).
+    altar_mask = gm.altars()
+    if not altar_mask.is_empty():
+        first = altar_mask.positions()[0]
+        nodes.append({"label": "A1", "type": "altar", "id": 1, "coords": (first.x, first.y),
+                      "tiles": _altar_access_tiles(altar_mask, impassable)})
 
     _mark("altars")
 
@@ -427,21 +416,51 @@ def build_lookup_tables():
     # towards S). Roots are at distance 0, so overlapping tile sets give
     # distance 0 on their own.
     _mark("slots")
-    altar_tiles = _tile_lists([a["tiles"] for a in altars], width)
-    reach_altars = cambc.Bitboard()
-    for a in altars:
-        reach_altars |= a["tiles"]
-    row = _bfs(impassable, spawn, slots_from[0] | reach_altars)
+    row = _bfs(impassable, spawn, slots_from[0])
     s_row = reader.read(row)
-    s_altars = bytes([min(_gather(row, [2 * i for i in t]), default=UNREACHABLE)
-                      for t in altar_tiles])
+
+    # Islands: camps walking cannot reach but a dash over a one-tile hole can. When there are any,
+    # EVERY search below runs in the dash graph (bridge holes passable), so island distances need
+    # no patching and the searches can stop early (see `dead`).
+    graph = impassable
+    global _island_frac, _island_count
+    if s_row.count(UNREACHABLE):
+        bridges = dashmap.bridge_holes()
+        if not bridges.is_empty():
+            graph = impassable & ~bridges
+            s_dash = reader.read(_bfs(graph, spawn, slots_from[0]))
+            walk = bytes(_gather(s_row, slot_of))
+            dash = bytes(_gather(s_dash, slot_of))
+            islands = [w == UNREACHABLE and d != UNREACHABLE for w, d in zip(walk, dash)]
+            for node, flag in zip(camps, islands):
+                node["island"] = flag
+            if True in islands:
+                _island_count = islands.count(True)
+                _island_frac = sum([v for v, i in zip(values, islands) if i]) / max(sum(values), 1e-9)
+            s_row = s_dash
+
+    # Camps no search can reach (walled in, or on the enemy side): out of every destination set,
+    # otherwise no search could ever "reach all destinations" and each one would flood the map.
+    dead = ()
+    if s_row.count(UNREACHABLE):
+        dead = [s for s in range(slots) if s_row[s] == UNREACHABLE]
+        slots_from = [cambc.Bitboard()]
+        for s in range(slots - 1, -1, -1):
+            slots_from.insert(0, slots_from[0] | slot_nodes[s]["tiles"]
+                              if s_row[s] != UNREACHABLE else slots_from[0])
 
     _mark("S")
+    cap = NIBBLE_CAP if encoding == lookup_codec.ENC_NIBBLE else MAX_DIST
     # Camp -> camp distances, upper triangle only: row i holds the distances from
     # camp i to the camps after it (camp order).
     if mirror is None:
-        tri = [reader.read(_bfs(impassable, node["tiles"], slots_from[k + 1]), k + 1)
-               if k + 1 < n else b"" for k, node in enumerate(camps)]
+        tri = []
+        for k, node in enumerate(camps):
+            if k + 1 >= n or s_row[k] == UNREACHABLE or slots_from[k + 1].is_empty():
+                tri.append(bytes([UNREACHABLE]) * max(n - k - 1, 0))
+                continue
+            part = reader.read(_bfs(graph, node["tiles"], slots_from[k + 1], cap), k + 1)
+            tri.append(_uncap(part, k + 1, dead) if cap < MAX_DIST else part)
     else:
         # One search per mirror pair (from its first camp), read at the slots that
         # are not covered yet. With A = d(m_t, m_u) = d(m_t', m_u') and
@@ -452,8 +471,14 @@ def build_lookup_tables():
         searched = []                         # searched[t]: row of pair t, zero padded
         matrix = []                           # matrix[s]: distances from slot s to all slots
         for t in range(slots // 2):
-            part = reader.read(_bfs(impassable, slot_nodes[2 * t]["tiles"],
-                                    slots_from[2 * t]), 2 * t)
+            if ((s_row[2 * t] == UNREACHABLE and s_row[2 * t + 1] == UNREACHABLE)
+                    or slots_from[2 * t].is_empty()):
+                part = bytes([UNREACHABLE]) * (slots - 2 * t)     # nothing to search from / to
+            else:
+                part = reader.read(_bfs(graph, slot_nodes[2 * t]["tiles"],
+                                        slots_from[2 * t], cap), 2 * t)
+                if cap < MAX_DIST:
+                    part = _uncap(part, 2 * t, dead)
             a_col = bytes(map(itemgetter(2 * t), searched))        # d(m_u, m_t), u < t
             b_col = bytes(map(itemgetter(2 * t + 1), searched))    # d(m_u, m_t'), u < t
             merged = bytearray(slots)
@@ -468,170 +493,45 @@ def build_lookup_tables():
     rows = [bytes(_gather(s_row, slot_of))] + tri
 
     _mark("bfs")
-
-    # Nearest altar of S and of every camp. One search per altar (per mirror pair
-    # of altars), run *from* the altar and read at the camps. Each (distance,
-    # altar id) pair is packed in one number, distance * 256 + id, so that the
-    # entry-wise min keeps the nearest altar (and its id) natively. A search can
-    # never improve a camp farther away than its current best, so it stops at
-    # the largest current best: most searches, after the first, are cut short.
-    none = UNREACHABLE * 256                                      # distance 255, no altar
-    best_s = min(min([s * 256 + a for a, s in enumerate(s_altars, 1)], default=none), none)
-    ones = int.from_bytes(b"\x01\x00\x00\x00" * slots, "little")
-    high = ones << 16
-    best = int.from_bytes(b"\x00\xff\x00\x00" * slots, "little")  # key 255 * 256 in every lane
-    altar_mirror = _mirror_altars(altars, components, width, height, flips) if mirror else None
-    done = [False] * len(altars)
-    bound = MAX_DIST
-    for i, node in enumerate(altars):
-        if done[i]:
-            continue
-        j = i if altar_mirror is None else altar_mirror[i]
-        done[i] = done[j] = True
-        w = reader.read(_bfs(impassable, node["tiles"], slots_from[0], bound))
-        best = _lane_min32(best, _altar_keys(w, i + 1), ones, high)
-        if j != i:                       # the mirrored altar sees every camp's mirror
-            swapped = bytearray(slots)
-            swapped[0::2], swapped[1::2] = w[1::2], w[0::2]
-            best = _lane_min32(best, _altar_keys(swapped, j + 1), ones, high)
-        bound = min(MAX_DIST, max(best.to_bytes(4 * slots, "little")[1::4], default=UNREACHABLE))
-    out = best.to_bytes(4 * slots, "little")
-    nearest = list(zip(bytes([best_s & 255]) + bytes(_gather(out[0::4], slot_of)),
-                       bytes([best_s >> 8]) + bytes(_gather(out[1::4], slot_of))))
+    # Nearest altar of S and of every camp: ONE search from every altar tile at once, read at the
+    # camps and at the spawn tiles (altars are a single node: the id is only a label).
+    if altars:
+        buf = _bfs(graph, altars[0]["tiles"], slots_from[0] | spawn)
+        w = bytes(_gather(reader.read(buf), slot_of))
+        spawn_idx = _tile_lists([spawn], width)[0]
+        d_s = min(_gather(buf, [2 * i for i in spawn_idx]), default=UNREACHABLE)
+    else:
+        w = bytes([UNREACHABLE]) * n
+        d_s = UNREACHABLE
+    ids = w.translate(_ALTAR_ID)
+    nearest = list(zip(bytes([0 if d_s == UNREACHABLE else 1]) + ids, bytes([d_s]) + w))
 
     _mark("altars-nearest")
-    _validate(nodes, camp_stats)
     return nodes, camp_stats, encoding, rows, nearest
 
 
-def _validate(nodes, camp_stats):
-    camp_ids = {n["id"] for n in nodes if n["type"] == "camp"}
-    assert camp_ids == set(camp_stats), "camp nodes and stats records differ"
-    assert all(s["health"] >= 1 for s in camp_stats.values())
-
-
-_features = None
-
-
-def _features_from_tables(nodes, camp_stats, rows):
-    """Map tag weights from the lookup tables already built (no extra map walk)."""
-    camps = [n for n in nodes if n["type"] == "camp"]
-    total = max(len(camps), 1)
-    multi = big = monolith = 0
-    gems = gold_amt = gold_only_amt = 0
-    for node in camps:
-        if node.get("n_camps", 1) > 1:
-            multi += 1
-        stats = camp_stats.get(node["id"]) or {}
-        hp = stats.get("health", 0)
-        if node.get("big") or hp >= BIG_HEALTH:
-            big += 1
-        if hp >= 15000:
-            monolith += 1
-        gems += node.get("gems", 0) or 0
-        gold = node.get("gold", 0) or 0
-        gold_amt += gold
-        if node.get("gold_only"):
-            gold_only_amt += gold
-    loot = max(gems + gold_amt, 1)
-    # Vesper's bonus is on gold *camps*, not on a Monolith that also happens to drop gold.
-    gold_frac = gold_only_amt / loot
-    gem_frac = gems / loot
-    unreachable = 0
-    if rows:
-        unreachable = sum(1 for d in rows[0] if d == UNREACHABLE)
-    stun = 2.2 * big / total
-    shield = 2.2 * big / total
-    tank = 1.0 * big / total
-    heal = 1.4 * big / total
-    if monolith:
-        stun += 1.3
-        shield += 1.5
-        tank += 1.0
-        heal += 0.7
-    # Weights are 0..~2.5 (plus a monolith bump) so they swap the 3rd–5th pick, not Cassi.
-    return {
-        "aoe": 2.4 * multi / total,
-        "stun": stun,
-        "shield": shield,
-        "heal": heal,
-        "gold": 2.8 * gold_frac,
-        "gem": 2.2 * gem_frac,
-        "tank": tank,
-        "burst": 0.5,
-        "melee": 0.3 * multi / total,
-        "unreachable": unreachable / total,
-        "altars": sum(1 for n in nodes if n["type"] == "altar"),
-        "multi": multi / total,
-        "big": big / total,
-    }
-
-
-def _map_features():
-    """{tag: weight}: what the map rewards (see roster.choose_pick). Cached, never raises."""
-    global _features
-    if _features is None:
-        _features = {}
-        try:
-            if NODES and CAMP_STATS:
-                _features = _features_from_tables(NODES, CAMP_STATS, None)
-            else:
-                groups = cambc.game_map.camp_groups()
-                total = max(len(groups), 1)
-                multi = big = monolith = gems = gold_amt = gold_only_amt = 0
-                for g in groups:
-                    camps = g.camps()
-                    if len(camps) > 1:
-                        multi += 1
-                    kinds = [c.kind() for c in camps]
-                    if GOLEM in kinds or MONOLITH in kinds:
-                        big += 1
-                    if MONOLITH in kinds:
-                        monolith += 1
-                    gv, ge = g.gold_value(), g.gem_value()
-                    gold_amt += gv
-                    gems += ge
-                    if kinds and all(k == GOLD_CLUSTER for k in kinds):
-                        gold_only_amt += gv
-                loot = max(gems + gold_amt, 1)
-                stun = 2.2 * big / total
-                shield = 2.2 * big / total
-                tank = 1.0 * big / total
-                heal = 1.4 * big / total
-                if monolith:
-                    stun += 1.3
-                    shield += 1.5
-                    tank += 1.0
-                    heal += 0.7
-                _features = {"aoe": 2.4 * multi / total, "stun": stun,
-                             "shield": shield, "heal": heal,
-                             "gold": 2.8 * (gold_only_amt / loot),
-                             "gem": 2.2 * (gems / loot),
-                             "tank": tank, "burst": 0.5}
-        except Exception as error:
-            log("map features failed", repr(error))
-    return _features
+_island_frac = 0.0         # share of the map's loot on dash-only islands
+_island_count = 0
+_plan = None               # the roster plan, chosen once
 
 
 def play():
-    #Choose the desired champs
     n = cambc.draft.team_size()
     mine = cambc.draft.current_draft(cambc.Team.ALLY)
 
-    # Build and encode the lookup tables once, then (re)submit them as the
-    # draft memory (copied to every champion). Bots read them back with
-    # drafting.lookup_codec.load().
-    # The submit MUST come before the pick: after cambc.draft.pick() the turn
-    # is over for memory access ("requires the owning team's input boundary").
+    # Build and encode the lookup tables once, then (re)submit them as the draft memory.
+    # The submit MUST come before the pick: after cambc.draft.pick() the turn is over for
+    # memory access.
     prepare_lookup_tables()
     if ENCODED:
         cambc.draft_memory.submit(ENCODED)
 
-    try:
-        enemy = list(cambc.draft.current_draft(cambc.Team.ENEMY))
-    except Exception:
-        enemy = []
-    champ = roster.choose_pick(mine, enemy, n, _map_features())
+    global _plan
+    if _plan is None:                  # fixed plan, chosen once: many dash-only islands -> plan B
+        _plan = roster.plan_for(_island_frac)
+        log("Plan", "B (dash)" if _plan is roster.PLAN_B else "A", "island loot share %.2f, islands %d"
+            % (_island_frac, _island_count))
+    champ = roster.choose_pick(mine, n, _plan)
     if champ is not None:
         cambc.draft.pick(champ)
         log("Elegido", cambc.ChampionDraft.to_string(champ))
@@ -640,11 +540,10 @@ def play():
 def prepare_lookup_tables():
     """Build + encode the lookup tables the first time it is called.
 
-    Never raises: on any failure (too many camps for 1024 bytes, out of fuel...)
-    the draft memory stays empty, the champions are still picked, and the bots
-    fall back to their default targets.
+    Never raises: on any failure the draft memory stays empty, the champions are still picked
+    (plan A) and the bots fall back to their default targets.
     """
-    global NODES, CAMP_STATS, ENCODED, _prepared, _features
+    global NODES, CAMP_STATS, ENCODED, _prepared
     if _prepared:
         return
     _prepared = True
@@ -653,13 +552,11 @@ def prepare_lookup_tables():
         NODES, CAMP_STATS, encoding, rows, nearest = build_lookup_tables()
         ENCODED = lookup_codec.encode(NODES, CAMP_STATS, encoding, rows, nearest,
                                       VALUE_PRIORITY, GOLD_PRIORITY, GOLD_ONLY_VALUE)
-        _features = _features_from_tables(NODES, CAMP_STATS, rows)
         _mark("encode")
         if DUMP_TABLES:
             log("TABLES", ENCODED.hex())
-        # A single print: printing also costs fuel.
         log("Lookup tables:", len(NODES), "nodos, codificacion", encoding, ",", len(ENCODED),
-            "bytes.", _fuel_report(fuel_start))
+            "bytes.", "islands", _island_count, _fuel_report(fuel_start))
     except Exception as e:
         ENCODED = b""
         log("Error construyendo lookup tables:", repr(e), _fuel_report(fuel_start))

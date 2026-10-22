@@ -14,9 +14,9 @@ PRIORITY = [d for d, _ in ROSTER]
 GOLD_PRIORITY = 0.4
 VALUE_PRIORITY = 1.5
 GEM_CLUSTER_PRIORITY = 0.9
-# Camp groups made only of gold clusters have this fixed value in Lookup Table 1
-# (score = GOLD_ONLY_VALUE / dist), instead of the gems/gold formula.
-GOLD_ONLY_VALUE = 0.001
+# Gold-only camp priority is GOLD_ONLY_VALUE * gold / distance; the combat
+# advantage factor is applied later by the camp scoring functions.
+GOLD_ONLY_VALUE = 1
 GOLD_CLUSTER = cambc.CampType.GOLD_CLUSTER
 GOLEM = cambc.CampType.GOLEM
 MONOLITH = cambc.CampType.MONOLITH

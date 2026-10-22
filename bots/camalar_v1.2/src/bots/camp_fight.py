@@ -21,6 +21,7 @@ import bots.helper as helper
 import bots.abilities as plan
 import bots.prof as prof
 from bots import roster
+from bots import dashmap
 from bots.common import (
     SQUAD, NONE, CAPTURE_PRIORITY, full_mask, log, my_index, safe_move,
     ARRIVED_BYTE, DEAD_BYTE, MILESTONES_BYTE, UNSYNC_BYTE,
@@ -29,6 +30,8 @@ from bots.common import (
     REPLAN_REQUEST_BIT, REPLANNED_BIT, near_enemy_base,
     _set_flag, MEM, touch, vmemo, walk_blocked, dash_blocked, visible_tiles, enemy_champions, ally_champions,
     distance_field, fresh_field, free_step, all_camps, camp_static,
+    in_strike, get_dash_idx, set_dash_idx, strike_possible, strike_active, MAX_STRIKE_CAMPS,
+    other_group_mask, dasher_mask,
 )
 from drafting import lookup_codec
 
@@ -56,6 +59,18 @@ REPLAN_COOLDOWN = 50          # rounds an abandoned (re-planned) camp is not pic
 REPLAN_SIGHT_DIST = 12        # enemies seen near their base re-plan the target only if it is this close to them
 REPLAN_FAR_DIST = 20          # after a chase, re-plan when the target camp is farther than this
 MILESTONE_GOLD = 150
+STRIKE_GATHER_RADIUS = 5      # strikers wait at the crossing until the others are this close
+STRIKE_GATHER_TURNS = 10      # ...for at most this many rounds
+STRIKE_WAIT_REPLAN = 70       # a striker in position waits this long for the rest before dropping the target
+STRIKE_LAUNCH_MARGIN = 0.8    # launch when island rate (x ISLAND_BIAS) beats this share of what the dashers add to the main squad
+STRIKE_KEEP_MARGIN = 0.6      # a running strike continues while it beats this share (leaving is cheaper to keep than to restart)
+STRIKE_PIT = 1                # the pit melee stands this close; monsters hit the nearest body
+STRIKE_HOLD_MIN = 2           # everyone else stays at least this far, so the pit stays strictly nearest
+STRIKE_HOLD_MAX = 4           # ...and at most this far, so the strike is still one group
+STRIKE_SWAP = 0.10            # a melee this far behind the healthiest one gives the pit up
+STRIKE_FORM_WAIT = 35         # rounds spent next to an island camp without a safe open, then drop it
+STRIKE_HOT_WAIT = 12          # rounds to stay out of an island camp the group is not ready to fight
+STRIKE_CAPTURE_WAIT = 18      # rounds a cleared island may wait for its capturer before the group moves on
 DEBUG_STATUS = False          # True: log a status line every 25 rounds (shared memory, health...)
 
 # Both slots of every champion; kinds are filtered by plan.is_fight_spell / the reset check.
@@ -484,6 +499,68 @@ def approach_goals(aim_pos, me, blocked):
     return goals
 
 
+def _danger_pad(camps):
+    """Tiles adjacent to a damaging monster: anyone standing here can be the nearest body."""
+    danger = cambc.Bitboard()
+    for camp in camps:
+        try:
+            if camp_static(camp)[1] <= 0:
+                continue
+            danger |= tiles_around(camp.position(), STRIKE_PIT)
+        except Exception:
+            continue
+    return danger
+
+
+def formation_goals(me, aim, blocked, camps=()):
+    """Tiles this striker should stand on. Non-strikers use the plain attack ring.
+
+    The pit melee takes the attack tiles. Everyone else stays off the tiles next to any
+    damaging monster, so the pit is the nearest body and the camp's damage stays on them.
+    """
+    goals = approach_goals(aim, me, blocked)
+    if not in_strike():
+        return goals
+    try:
+        role = strike_role(me)
+    except Exception:
+        return goals
+    if role == "tank":
+        return goals
+    danger = _danger_pad(camps)
+    outer = (tiles_around(aim, STRIKE_HOLD_MAX) & ~tiles_around(aim, STRIKE_PIT)
+             & ~blocked & ~danger)
+    if role == "ranged":
+        attack = goals & ~danger & ~tiles_around(aim, STRIKE_PIT)
+        if not attack.is_empty():
+            return attack
+        return outer if not outer.is_empty() else goals
+    if not outer.is_empty():
+        return outer
+    fallback = goals & ~danger
+    return fallback if not fallback.is_empty() else goals
+
+
+def approach_step(target):
+    """One step of the camp approach. Strikers walk to their formation slot and only the pit dashes in."""
+    me = cambc.me()
+    if not me.can_move():
+        return False
+    focus = focused_camp(target)
+    aim = focus.position() if focus is not None else target
+    blocked = blocked_tiles(target)
+    goals = formation_goals(me, aim, blocked, live_camps(target))
+    if goals.is_empty():
+        return False
+    dash = True
+    if in_strike():
+        try:
+            dash = strike_role(me) == "tank"
+        except Exception:
+            dash = False
+    return step_towards(me, blocked, goals, allow_dash=dash, key=("mv", aim.x, aim.y))
+
+
 def has_arrived(target):
     me = cambc.me()
     if is_cleared(target):
@@ -507,6 +584,11 @@ def _synced_mask():
     return full_mask() & ~MEM[UNSYNC_BYTE]
 
 
+def plan_idx():
+    """Camp index this champion works on: the strike target for a striker, else TARGET_ID."""
+    return get_dash_idx() if in_strike() else MEM[TARGET_ID_BYTE]
+
+
 def leader_index():
     """Lowest-index alive synced champion (any alive one if none is synced)."""
     alive = _alive_mask()
@@ -518,6 +600,18 @@ def leader_index():
 
 
 _wait_since = {}        # target key -> (first round the ready champions could not start, plan seq)
+
+
+_gsize = {}
+
+
+def _group_size(target):
+    """Monsters in the group at `target` (static)."""
+    key = (target.x, target.y)
+    n = _gsize.get(key)
+    if n is None:
+        n = _gsize[key] = len(camp_group(target).camps())
+    return n
 
 
 def _camp_now(target, stats, key):
@@ -600,9 +694,9 @@ def _fight_ratio(target, key, absent, force_bit=0):
     if not ready:
         return None
     names = [name for i, name in enumerate(SQUAD) if ready & (1 << i)]
-    damage, health = helper.damage_and_health(names, live=_live_health())
-    health = max(health, 1.0)
-    return (damage * health) / max(camp_dmg * camp_hp, 1e-6), awake, camp_hp, damage
+    summary = helper.squad_summary(names, live=_live_health())
+    damage, health, incoming = summary.evaluate(camp_hp, camp_dmg, _group_size(target))
+    return (damage * health) / max(incoming * camp_hp, 1e-6), awake, camp_hp, damage
 
 
 def camp_finishable(me, target, camps):
@@ -616,7 +710,7 @@ def camp_finishable(me, target, camps):
         absent = (MEM[DEAD_BYTE] | away_mask()) & full_mask()
         mask = _present_mask(target, absent, APPROACH_FIGHT, 1 << my_index())
         names = [name for i, name in enumerate(SQUAD) if mask & (1 << i)]
-        damage, _ = helper.damage_and_health(names, live=_live_health())
+        damage = helper.squad_summary(names, live=_live_health()).dps
         if damage <= 0:
             return False
         pos = me.position()
@@ -630,6 +724,219 @@ def camp_finishable(me, target, camps):
         return hp / damage <= FINISH_MARGIN * me.health() / incoming
     except Exception:
         return False
+
+
+def _striker_bodies():
+    """{squad index: (pos, health fraction, strength, ranged)} of this champion and visible strikers."""
+    bodies = {}
+
+    def add(ch, idx):
+        if not (dasher_mask() & (1 << idx)):
+            return
+        spec = roster.spec(ch.champion_name())
+        bodies[idx] = (ch.position(), ch.health() / max(ch.max_health(), 1.0),
+                       ch.strength(), spec.role == "ranged")
+
+    me = cambc.me()
+    add(me, my_index())
+    for ch in ally_champions():
+        try:
+            if not ch.is_alive():
+                continue
+            name = ch.champion_name()
+            if name not in SQUAD:
+                continue
+            add(ch, SQUAD.index(name))
+        except Exception:
+            continue
+    return bodies
+
+
+def _living_strikers(absent):
+    return dasher_mask() & full_mask() & ~absent
+
+
+def _pit_index(bodies, living):
+    """Squad index of the melee who should stand in the pit, or None when the strike is all ranged.
+
+    The healthiest melees (within STRIKE_SWAP of the best fraction) are eligible; the hardest
+    hitter among them takes the pit so the damage is in melee while it is still safe.
+    """
+    best_frac = None
+    melees = []
+    for idx, (_pos, frac, strength, ranged) in bodies.items():
+        if ranged or not (living & (1 << idx)):
+            continue
+        melees.append((frac, strength, idx))
+        if best_frac is None or frac > best_frac:
+            best_frac = frac
+    if not melees:
+        return None
+    band = [item for item in melees if item[0] >= best_frac - STRIKE_SWAP]
+    band.sort(key=lambda item: (-item[1], item[2]))
+    return band[0][2]
+
+
+def strike_role(me=None):
+    """'tank' (the pit), 'off' (melee waiting one tile behind) or 'ranged'."""
+    me = cambc.me() if me is None else me
+    if roster.spec(me.champion_name()).role == "ranged":
+        return "ranged"
+    absent = (MEM[DEAD_BYTE] | away_mask()) & full_mask()
+    pit = _pit_index(_striker_bodies(), _living_strikers(absent))
+    return "tank" if pit is None or pit == my_index() else "off"
+
+
+def _strike_capturer(target):
+    """Who stands on the cleared island. Vesper's gold bonus wins; otherwise the lowest index."""
+    best = None
+
+    def consider(idx, pos, name):
+        nonlocal best
+        if not (dasher_mask() & (1 << idx)):
+            return
+        if pos.chebyshev_distance(target) > 8:
+            return
+        key = (0 if roster.spec(name).gold_capture else 1, idx)
+        if best is None or key < best[0]:
+            best = (key, idx)
+
+    me = cambc.me()
+    consider(my_index(), me.position(), me.champion_name())
+    for ch in ally_champions():
+        try:
+            if not ch.is_alive():
+                continue
+            name = ch.champion_name()
+            if name not in SQUAD:
+                continue
+            consider(SQUAD.index(name), ch.position(), name)
+        except Exception:
+            continue
+    return my_index() if best is None else best[1]
+
+
+def _spawn_occupied(target):
+    """An ally is standing on the cleared camp's spawn tiles (the capture is in progress)."""
+    try:
+        spawn = camp_group(target).spawn_tiles()
+    except Exception:
+        return False
+    if spawn.is_set(cambc.me().position()):
+        return True
+    for ch in ally_champions():
+        try:
+            if ch.is_alive() and spawn.is_set(ch.position()):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _healthier_striker(me):
+    """Another striker close by is clearly healthier: they can take the pit, so do not recall."""
+    if not in_strike():
+        return False
+    mine = me.health() / max(me.max_health(), 1.0)
+    for _idx, (pos, frac, _strength, _ranged) in _striker_bodies().items():
+        if pos == me.position():
+            continue
+        if me.position().chebyshev_distance(pos) > STRIKE_HOLD_MAX + 2:
+            continue
+        if frac >= mine + 0.05:
+            return True
+    return False
+
+
+def _present_can_hit(bodies, present, target):
+    """Someone already with the camp can reach a live monster. The focus is often buried in the pack."""
+    spots = []
+    for camp in live_camps(target):
+        try:
+            spots.append(camp.position())
+        except Exception:
+            continue
+    if not spots:
+        return False
+    for idx in present:
+        pos, _frac, _strength, ranged = bodies[idx]
+        reach = 3 if ranged else 1
+        for spot in spots:
+            if pos.chebyshev_distance(spot) <= reach:
+                return True
+    return False
+
+
+def _strike_grouped(target, absent):
+    """Every living striker is in sight and next to this camp."""
+    living = _living_strikers(absent)
+    if not living:
+        return False
+    bodies = _striker_bodies()
+    for idx in range(len(SQUAD)):
+        if not (living & (1 << idx)):
+            continue
+        if idx not in bodies or bodies[idx][0].chebyshev_distance(target) > 8:
+            return False
+    return True
+
+
+def _strike_leader(absent):
+    """Lowest-index living striker. Only that one drops an island, so two bots cannot
+    each advance the target in the same round and skip a camp."""
+    living = _living_strikers(absent)
+    for idx in range(len(SQUAD)):
+        if living & (1 << idx):
+            return idx == my_index()
+    return False
+
+
+def _strike_can_open(target, key, absent, allow_missing=False, need_hit=True):
+    """True when the strikers at the camp win the pit fight.
+
+    Allies still walking in do not count. Opening on a padded ratio is how the first
+    body wakes the camp and dies before the others arrive. allow_missing: after a long
+    wait, a striker who is still out of sight is left out of the ratio instead of
+    blocking the camp forever. need_hit: someone must already be in range; without it
+    the ratio alone decides whether to step out of an awake camp.
+    """
+    focus = focused_camp(target)
+    if focus is None:
+        return False
+    center = focus.position()
+    living = _living_strikers(absent)
+    if not (living & (1 << my_index())):
+        return False
+    bodies = _striker_bodies()
+    present = []
+    for idx in range(len(SQUAD)):
+        if not (living & (1 << idx)):
+            continue
+        if idx not in bodies:
+            if not allow_missing:
+                return False
+            continue
+        if bodies[idx][0].chebyshev_distance(center) > 6:
+            return False
+        present.append(idx)
+    if not present:
+        return False
+    if need_hit and not _present_can_hit(bodies, present, target):
+        return False
+    pit = _pit_index(bodies, living)
+    stats = _camp_stats(target)
+    if stats is None:
+        return False
+    names = [SQUAD[idx] for idx in present]
+    pit_name = SQUAD[pit] if pit is not None and pit in present else None
+    camp_hp, camp_dmg, _awake = _camp_now(target, stats, key)
+    summary = helper.squad_summary(names, live=_live_health(), pit=True, pit_name=pit_name)
+    damage, health, incoming = summary.evaluate(camp_hp, camp_dmg, _group_size(target))
+    if damage <= 0:
+        return False
+    if camp_hp / damage <= FINISH_TURNS:
+        return True
+    return (damage * health) / max(incoming * camp_hp, 1e-6) >= helper.STRIKE_WIN
 
 
 def squad_ready(target):
@@ -651,12 +958,26 @@ def squad_ready(target):
     absent = dead | away
 
     if key in _engaged:
-        if _engaged_absent.get(key, absent) == absent:
+        prev = _engaged_absent.get(key, absent)
+        if prev == absent or (absent & ~prev) == 0:
+            # Same group, or someone joined. A returning striker must not cancel the fight.
+            _engaged_absent[key] = absent
             return True
-        _engaged.discard(key)           # someone left / came back: judge again (with live numbers)
+        _engaged.discard(key)           # someone left: judge the ones still here
+
+    if in_strike():
+        # Island camps open only in formation, and only when the pit actually wins.
+        # "Everyone has arrived" is not enough: that bypass started fights the group loses.
+        if _strike_can_open(target, key, absent):
+            _engaged.add(key)
+            _engaged_absent[key] = absent
+            log("strike open", target)
+            return True
+        return False
 
     alive_count = bin(full & ~absent).count("1")
-    if away == 0 and (arrived | dead) == full and alive_count >= 2:
+    other = other_group_mask()
+    if (away & ~other) == 0 and (arrived | dead | other) == full and alive_count >= 2:
         _engaged.add(key)
         _engaged_absent[key] = absent
         return True
@@ -755,10 +1076,7 @@ def on_capture_complete(me, target, gold=None, milestones=None):
     gold = me.gold_count() if gold is None else gold
     milestones = MEM[MILESTONES_BYTE] if milestones is None else milestones
 
-    bit = 1 << SQUAD.index(name)
-    if not milestones & bit:
-        if gold >= MILESTONE_GOLD:
-            MEM[MILESTONES_BYTE] |= bit
+    return      # the milestone bits were never read; MILESTONES_BYTE bits 0-5 hold the strike target now
 
 
 def _reward_available(target):
@@ -825,6 +1143,36 @@ def _attack(me, camps):
     return True
 
 
+_gather = [None, -99]          # [round the current wait began, last round we waited]
+
+
+def _strike_hold():
+    """At a crossing: True = keep waiting so the strikers cross, and then attack, TOGETHER.
+
+    Waits (at most STRIKE_GATHER_TURNS) until every other living, present striker is within
+    STRIKE_GATHER_RADIUS of this champion (vision is 8, so they are seen when close).
+    """
+    now = cambc.round_number()
+    if _gather[0] is None or now - _gather[1] > 2:      # a new waiting episode
+        _gather[0] = now
+    _gather[1] = now
+    if now - _gather[0] >= STRIKE_GATHER_TURNS:
+        return False
+    expected = _alive_mask() & dasher_mask() & ~(1 << my_index())
+    if not expected:
+        return False
+    pos = cambc.me().position()
+    close = 0
+    for ch in ally_champions():
+        try:
+            name = ch.champion_name()
+            if name in SQUAD and ch.is_alive() and ch.position().chebyshev_distance(pos) <= STRIKE_GATHER_RADIUS:
+                close |= 1 << SQUAD.index(name)
+        except Exception:
+            continue
+    return (expected & ~close) != 0
+
+
 def step_towards(me, blocked, goals, allow_dash=True, key=None):
     """Move one turn's worth towards the nearest of `goals`, dashing when that gets there sooner.
 
@@ -846,7 +1194,7 @@ def step_towards(me, blocked, goals, allow_dash=True, key=None):
     prof.mark("step.field")
     current_dist = field.get(pos)
     if current_dist >= 65535:
-        return False
+        return dashmap.bridge_step(me, blocked, goals, key, _strike_hold if in_strike() else None)     # island: dashers cross one-tile holes
 
     # 1. Walk only
     if not reused:
@@ -1084,6 +1432,8 @@ def _about_to_fight(target):
         return True
     full = full_mask()
     absent = (MEM[DEAD_BYTE] | away_mask()) & full
+    if in_strike():
+        return False                       # a spell before the formation is set wakes the camp early
     if (1 << my_index()) & absent:
         return False
     result = _fight_ratio(target, key, absent, 1 << my_index())
@@ -1175,15 +1525,43 @@ def _fight(me, target):
 
     # A spell that already reaches and forbids walking is the whole turn: stepping
     # would cancel it. Wolf and elk only hit at range 3, so range 4 is a free cast.
+    # Off-melee strikers never step into the pit: that tile is the tank's, and a second
+    # body there shares (or steals) the aggro the formation exists to concentrate.
+    if in_strike() and strike_role(me) == "off":
+        blocked = blocked_tiles(target)
+        goals = formation_goals(me, focus.position(), blocked, camps)
+        pos = me.position()
+        if me.can_move() and not goals.is_empty() and not goals.is_set(pos):
+            step_towards(me, blocked, goals, allow_dash=False, key=("form", focus.position().x, focus.position().y))
+        _cast(me, camps, "spell")
+        if is_cleared(target):
+            return
+        if _attack(me, camps) and is_cleared(target):
+            return
+        _cast(me, camps, "reset")
+        return
+
     held = _cast_before_step(me, camps)
+    if (not held and in_strike() and strike_role(me) == "ranged" and me.can_move()
+            and me.position().chebyshev_distance(focus.position()) <= STRIKE_PIT):
+        blocked = blocked_tiles(target)
+        goals = formation_goals(me, focus.position(), blocked, camps)
+        if not goals.is_empty() and not goals.is_set(me.position()):
+            step_towards(me, blocked, goals, allow_dash=False,
+                         key=("form", focus.position().x, focus.position().y))
     if not held and me.can_move() and not me.attack_tiles().is_set(focus.position()):
         blocked = blocked_tiles(target)
-        goals = approach_goals(focus.position(), me, blocked)
+        goals = (formation_goals(me, focus.position(), blocked, camps) if in_strike()
+                 else approach_goals(focus.position(), me, blocked))
         if not goals.is_empty():
             gap = me.position().chebyshev_distance(focus.position())
             # Gap == attack range + 1 is one walk into melee, which keeps the reset
             # for a second auto. Farther than that, a dash is what lands the hit.
-            step_towards(me, blocked, goals, allow_dash=gap > me.attack_range() + 1)
+            # Only the pit dashes: a ranged dash lands inside the camp and takes the aggro.
+            allow_dash = gap > me.attack_range() + 1
+            if in_strike() and strike_role(me) != "tank":
+                allow_dash = False
+            step_towards(me, blocked, goals, allow_dash=allow_dash)
 
     if not held:
         _cast(me, camps, "spell")   # before the attack, while movement is still unspent
@@ -1232,6 +1610,10 @@ class SquadState:
         self.wait_turns = 0           # turns spent under fire / backing off from an awake camp
         self.standoff_until = 0       # until this round: stay out of the awake camp's reach
         self.ready_wait = 0           # rounds spent in position, unable to start, waiting for the rest
+        self.was_striker = False      # last group this champion played in (main / strike)
+        self.dash_seen = NONE         # strike target as last observed
+        self.strike_clear_at = None   # (camp index, round) when this strike target was first seen cleared
+        self.hot_wait = 0             # rounds under fire at an island camp the group will not open
 
     # ------------------------------------------------------------- turn start
 
@@ -1274,17 +1656,24 @@ class SquadState:
         self.gold_start = me.gold_count()
         self.milestones_start = MEM[MILESTONES_BYTE]
         prof.mark("bt.pre")
-        self.observe_plan()
+        striker = in_strike()
+        if striker != self.was_striker:
+            self.switch_group(striker)
+        if striker:
+            self.observe_strike()
+        else:
+            self.observe_plan()
         self.check_capture_roles()
         self.track_capture(me)
         self.publish_sync()
         prof.mark("bt.observe")
-        self.leader_pick()
+        if not striker:
+            self.leader_pick()
         prof.mark("bt.leader_pick")
 
         # ARRIVED is not an event: recompute it every turn (bug 4).
         arrived = False
-        tid = MEM[TARGET_ID_BYTE]
+        tid = plan_idx()
         target = camp_position(tid) if tid != NONE else None
         if (target is not None and not self.on_capture_duty()
                 and not _retreating and not helper.is_saving() and not is_away()):
@@ -1474,6 +1863,16 @@ class SquadState:
             node = self.tribute_node(cambc.me())
         base = camps_near_enemy_base()
         prof.mark("lp.base")
+        if (not replan and strike_possible() and not strike_active()
+                and len(camps[0]) <= MAX_STRIKE_CAMPS):
+            # Island worth a dash strike? The dashers leave and the rest keep farming without them.
+            isl = helper.strike_value(tables, node, node, excluded | base, excluded | base,
+                                      STRIKE_LAUNCH_MARGIN)
+            if isl is not None:
+                set_dash_idx(camps[0].index(isl))
+                log("STRIKE launched", isl, "from", node)
+                if in_strike():                 # the leader is a dasher: a main leader picks next
+                    return
         picked = helper.pick_next_target(tables, node, excluded | base)
         prof.mark("lp.pick1")
         if picked is None and not replan:       # nothing else exists: allow them again
@@ -1501,6 +1900,10 @@ class SquadState:
         Only when the target camp or `sight_pos` (where enemies were seen) is within
         ENEMY_BASE_RADIUS of the enemy spawn, unless `force` (a chase took us away from it).
         """
+        if in_strike():                 # strikers re-plan their own target, never the squad's
+            if force:
+                self.abandon_strike(cambc.me())
+            return
         mem = MEM
         tid = mem[TARGET_ID_BYTE]
         if tid == NONE or mem[ARRIVED_BYTE] & REPLAN_REQUEST_BIT:
@@ -1522,8 +1925,8 @@ class SquadState:
 
     def squad_turn(self, me, move_towards):
         """The camp part of a turn: retreat, capture duty, or walk to and fight TARGET_ID."""
-        mem = MEM
-        tid = mem[TARGET_ID_BYTE]
+        #mem = MEM
+        tid = plan_idx()
         target = camp_position(tid) if tid != NONE else None
 
         # Back from a recall: spawn tiles only heal at the END of the turn, so stay
@@ -1548,6 +1951,9 @@ class SquadState:
             go_safe(me)
             self.wait_turns += 1
             self.check_stalled(me)
+            return
+        if in_strike():
+            self.strike_combat(me, target, tid, move_towards)
             return
         arrived = self.arrived
         if not arrived:
@@ -1590,6 +1996,67 @@ class SquadState:
         if not step_off.is_empty():
             safe_move(me, step_off.positions()[0] - me.position())
 
+    def _drop_island(self, me, tid, why):
+        """Leader only. Two strikers abandoning in one round used to skip the next island too."""
+        absent = (MEM[DEAD_BYTE] | away_mask()) & full_mask()
+        if not _strike_leader(absent):
+            return False
+        self.ready_wait = 0
+        self.hot_wait = 0
+        log(why, camp_label(tid))
+        self.abandon_strike(me)
+        return True
+
+    def strike_combat(self, me, target, tid, move_towards):
+        """Island camp: form up, open together, and do not walk into a camp the group will not win."""
+        if is_cleared(target):
+            self.declare_strike_kill(me, target, tid)
+            return
+        key = (target.x, target.y)
+        absent = (MEM[DEAD_BYTE] | away_mask()) & full_mask()
+        # The approach wait and the "this camp is killing us" wait are different clocks.
+        # Sharing them made the group replan the instant the first hit woke the camp.
+        allow_missing = self.ready_wait >= 18
+        if key not in _engaged and _strike_can_open(target, key, absent, allow_missing=allow_missing):
+            _engaged.add(key)
+            _engaged_absent[key] = absent
+            log("strike open", target)
+        if key in _engaged:
+            self.ready_wait = 0
+            self.hot_wait = 0
+            self.clear_camp(me, target, tid)
+            return
+
+        camps = live_camps(target)
+        awake = any(camp_awake(c) for c in camps)
+        if (awake and self.under_fire(me, target)
+                and not _strike_can_open(target, key, absent, allow_missing=True, need_hit=False)):
+            go_safe(me)
+            self.hot_wait += 1
+            if self.hot_wait >= STRIKE_HOT_WAIT:
+                self._drop_island(me, tid, "strike break off")
+            return
+
+        grouped = _strike_grouped(target, absent)
+        near = me.position().chebyshev_distance(target) <= 8
+        if grouped or near:
+            self.ready_wait += 1
+        else:
+            self.ready_wait = 0
+        limit = 30 if grouped else 70
+        if self.ready_wait >= limit:
+            if _strike_can_open(target, key, absent, allow_missing=True):
+                _engaged.add(key)
+                _engaged_absent[key] = absent
+                log("strike open", target)
+                self.ready_wait = 0
+                self.clear_camp(me, target, tid)
+                return
+            if not self._drop_island(me, tid, "strike could not form"):
+                move_towards(target)
+            return
+        move_towards(target)
+
     def clear_camp(self, me, target, tid):
         """In position at `target`: fight while monsters live, report the kill when they are gone."""
         key = (target.x, target.y)
@@ -1615,7 +2082,7 @@ class SquadState:
             else:
                 # In position, camp asleep, squad not strong enough yet: wait, but not forever.
                 self.ready_wait += 1
-                if self.ready_wait >= WAIT_REPLAN_TURNS:
+                if self.ready_wait >= (STRIKE_WAIT_REPLAN if in_strike() else WAIT_REPLAN_TURNS):
                     self.ready_wait = 0
                     log("waited too long for the squad at", camp_label(tid))
                     self.request_replan(me.position(), force=True)
@@ -1627,6 +2094,8 @@ class SquadState:
 
     def declare_kill(self, me, target, tid):
         """First bot to see the camp dead: queue the capture and free TARGET_ID for the leader."""
+        if in_strike():
+            return self.declare_strike_kill(me, target, tid)
         mem = MEM
         if mem[TARGET_ID_BYTE] == tid:
             # A capture that never completes (an enemy standing on the spawn tiles
@@ -1681,12 +2150,148 @@ class SquadState:
         else:
             self.step_off_capture(me)
 
+    # ------------------------------------------------------------------ dash strike
+
+    def switch_group(self, striker):
+        """Entering / leaving the strike: forget the other group's plan state."""
+        self.was_striker = striker
+        self.rebase = True
+        self.target_idx = NONE
+        self.dash_seen = get_dash_idx() if striker else NONE
+        self.arrived = False
+        self.wait_turns = self.ready_wait = self.hot_wait = 0
+        self.standoff_until = 0
+        self.strike_clear_at = None
+        _set_flag(ARRIVED_BYTE, False)
+        _engaged.clear()
+        touch()
+        log("GROUP", "strike" if striker else "main", "target", camp_label(self.dash_seen))
+
+    def observe_strike(self):
+        """Strike target changed (a dasher cleared it, or abandoned it): the old camp is over."""
+        idx = get_dash_idx()
+        if idx != self.dash_seen:
+            prev = self.dash_seen
+            if prev != NONE:
+                self._record_kill(prev)
+            # The group already waited out the capture before publishing the next camp. A capturer
+            # whose island was abandoned drops it and leaves with the others.
+            if self.local_capture != NONE and self.local_capture != idx:
+                clear_capture(self.local_capture, shared=False)
+                self.local_capture = NONE
+            self.strike_clear_at = None
+            self.wait_turns = self.ready_wait = self.hot_wait = 0
+            self.standoff_until = 0
+            _engaged.clear()
+            target = camp_position(idx) if idx != NONE else None
+            if target is not None:
+                _cleared_latch.pop((target.x, target.y), None)
+                _saw_alive.discard((target.x, target.y))
+            touch()
+            self.dash_seen = idx
+        self.target_idx = idx
+        self.idle_turns = 0
+
+    def strike_next(self, me, from_label):
+        """Camp index of the next island for the strike, or None: the strike is over (dashers rejoin)."""
+        tables = lookup_codec.load()
+        camps = _camps()
+        if not tables or camps is None:
+            return None
+        excluded = helper.unavailable(self.cleared) | camps_near_enemy_base() | {from_label}
+        pending = MEM[CAPTURE_ID_BYTE]
+        if pending != NONE and camp_label(pending) is not None:
+            excluded = excluded | {camp_label(pending)}
+        main_tid = MEM[TARGET_ID_BYTE]
+        main_node = camp_label(main_tid) if main_tid != NONE else from_label
+        label = helper.strike_value(tables, from_label, main_node, excluded, excluded, STRIKE_KEEP_MARGIN)
+        return None if label is None else camps[0].index(label)
+
+    def declare_strike_kill(self, me, target, tid):
+        """Island camp is dead: one striker captures, the others wait, then the group leaves together.
+
+        Publishing the next island here used to send everyone but the capturer ahead, and the
+        next camp was fought a body short.
+        """
+        label = camp_label(tid)
+        if label is None or get_dash_idx() != tid:
+            return
+        now = cambc.round_number()
+        if self.strike_clear_at is None or self.strike_clear_at[0] != tid:
+            self.strike_clear_at = (tid, now)
+            self.cleared[label] = helper.respawn_round(target)
+            log("strike down", label)
+        if not _reward_available(target):
+            self._advance_strike(me, label)
+            return
+        if now - self.strike_clear_at[1] > STRIKE_CAPTURE_WAIT and not _spawn_occupied(target):
+            log("strike capture timeout", label)
+            self._advance_strike(me, label)
+            return
+        if _strike_capturer(target) == my_index():
+            if self.local_capture == NONE:
+                self.local_capture = tid
+                self.local_since = now
+                log("strike capture", label)
+            self.capture_step(me)
+        else:
+            self._hold_with_group(me, target)
+
+    def _hold_with_group(self, me, target):
+        """Stay next to a cleared island, off its spawn tiles, until the capturer is done."""
+        if not me.can_move():
+            return
+        spawn = camp_group(target).spawn_tiles()
+        pos = me.position()
+        if spawn.is_set(pos):
+            off = tiles_around(pos, 1) & ~spawn & ~walk_blocked(me)
+            if not off.is_empty():
+                safe_move(me, off.positions()[0] - pos)
+            return
+        if pos.chebyshev_distance(target) <= STRIKE_HOLD_MAX:
+            return
+        blocked = walk_blocked(me)
+        goals = tiles_around(target, STRIKE_HOLD_MIN) & ~spawn & ~blocked
+        if goals.is_empty():
+            goals = tiles_around(target, STRIKE_HOLD_MAX) & ~blocked
+        if not goals.is_empty():
+            step_towards(me, blocked, goals, allow_dash=False, key=("hold", target.x, target.y))
+
+    def _advance_strike(self, me, label):
+        """Capture is over (or given up): publish the next island, or end the strike."""
+        if camp_label(get_dash_idx()) != label:
+            return
+        nxt = self.strike_next(me, label)
+        set_dash_idx(NONE if nxt is None else nxt)
+        _set_flag(ARRIVED_BYTE, False)
+        self.arrived = False
+        self.strike_clear_at = None
+        log("strike cleared", label, "next", camp_label(nxt) if nxt is not None else "none: strike over")
+        self.observe_strike()
+
+    def abandon_strike(self, me):
+        """Drop the strike target (stalled / chased away): cooldown it and pick another island or end."""
+        idx = get_dash_idx()
+        label = camp_label(idx)
+        if idx == NONE or label is None:
+            return
+        self.cleared[label] = cambc.round_number() + REPLAN_COOLDOWN
+        nxt = self.strike_next(me, label)
+        set_dash_idx(NONE if nxt is None else nxt)
+        log("strike re-plan", label, "->", camp_label(nxt) if nxt is not None else "over")
+        self.observe_strike()
+
     # --------------------------------------------------------------- capturing
 
     def end_capture(self, cid, shared):
+        label = camp_label(cid) if cid != NONE else None
+        # A finished island capture is what releases the rest of the strike to the next camp.
+        strike = not shared and label is not None and get_dash_idx() == cid
         clear_capture(cid, shared)
         if not shared:
             self.local_capture = NONE
+        if strike:
+            self._advance_strike(cambc.me(), label)
 
     def capture_step(self, me):
         """Capturer: stand on a spawn tile of the camp (CAPTURE_ID, or the local one) until the reward is verified."""
@@ -1796,6 +2401,8 @@ class SquadState:
                 return False
             if camps and target is not None and camp_finishable(me, target, camps):
                 return False                            # the camp is about to die: stay and finish it
+            if _healthier_striker(me):
+                return False                            # the pit swaps; recalling would split the strike
             _retreating = True
             set_away(True)                      # leaving: the team stops waiting for us
             log("retreating at health", me.health(), "/", me.max_health(), "round", cambc.round_number(),
@@ -1858,7 +2465,10 @@ class SquadState:
             return self.node
         pos = me.position()
         best, best_dist = self.node, 10 ** 9
+        tables = lookup_codec.load()
         for label, (x, y) in zip(camps[0], camps[1]):
+            if tables is not None and tables.is_island(label):
+                continue                    # no stored altar distance for island camps
             dist = max(abs(pos.x - x), abs(pos.y - y))
             if dist < best_dist:
                 best, best_dist = label, dist

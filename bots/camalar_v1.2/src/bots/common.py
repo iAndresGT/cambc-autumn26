@@ -416,13 +416,78 @@ def set_away(value, index=None):
         MEM[byte] = new
 
 
+# ------------------------------------------------------------ dash strike
+# MILESTONES_BYTE bits 0-5 were a write-only "150g milestone" flag nobody read; they now hold the
+# STRIKE target: 0 = no strike, else camp index + 1 (so camps 0..62 only; MAX_STRIKE_CAMPS).
+# While a strike is out, every TRAVEL dasher is a striker (its plan is the strike target) and every
+# other champion, including combat-dash tanks, stays with the main squad. away_mask() is VIEW-based:
+# the main squad sees the strikers as away, the strikers see everyone else as away, so the squad
+# maths (leader, ready ratio, power, present masks) work unchanged for either group.
+DASH_IDX_MASK = 0x3F
+MAX_STRIKE_CAMPS = 62
+_dmask = (-1, 0)
+
+
+def dasher_mask():
+    """Bit i = SQUAD member i travel-dashes (static). Combat dashes stay with the main squad."""
+    global _dmask
+    if _dmask[0] != len(SQUAD):
+        m = 0
+        for i, name in enumerate(SQUAD):
+            if roster.spec(name).travel_dash:
+                m |= 1 << i
+        _dmask = (len(SQUAD), m)
+    return _dmask[1]
+
+
+def strike_possible():
+    """Mixed squad: at least one dasher and at least one champion that cannot dash."""
+    m = dasher_mask()
+    return m != 0 and m != full_mask()
+
+
+def strike_active():
+    return bool(MEM.buf[MILESTONES_BYTE] & DASH_IDX_MASK)
+
+
+def get_dash_idx():
+    v = MEM[MILESTONES_BYTE] & DASH_IDX_MASK
+    return NONE if v == 0 else v - 1
+
+
+def set_dash_idx(index):
+    cur = MEM[MILESTONES_BYTE]
+    new = (cur & 0xC0) | (0 if index == NONE else index + 1)
+    if new != cur:
+        MEM[MILESTONES_BYTE] = new
+
+
+def other_group_mask():
+    """Squad members of the OTHER group while a strike is out (0 when none): they are not 'away'
+    in the sense of having left the fight, they simply play a different plan."""
+    if not strike_active():
+        return 0
+    d = dasher_mask()
+    return (full_mask() & ~d) if (_my_bit() & d) else d
+
+
+def in_strike():
+    """This champion is a dasher and a strike is out."""
+    return strike_active() and bool(_my_bit() & dasher_mask())
+
+
 def away_mask():
     """Bit i = squad index i is away (bits 0-5, like the other masks)."""
     # AWAY of index i: byte i // 2, bit 6 + i % 2 (see AWAY_BYTES), so every byte holds two.
     buf = MEM.buf
     mask = (((buf[DEAD_BYTE] >> 6) & 3) | (((buf[MILESTONES_BYTE] >> 6) & 3) << 2)
             | (((buf[UNSYNC_BYTE] >> 6) & 3) << 4))
-    return mask & ((1 << len(SQUAD)) - 1)
+    full = (1 << len(SQUAD)) - 1
+    mask &= full
+    if buf[MILESTONES_BYTE] & DASH_IDX_MASK:         # a dash strike is out: each group sees the other as away
+        dashers = dasher_mask()
+        mask |= (full & ~dashers) if (_my_bit() & dashers) else dashers
+    return mask
 
 
 def is_away_name(name):

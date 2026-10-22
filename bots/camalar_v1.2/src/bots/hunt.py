@@ -38,7 +38,7 @@ from bots.common import (
     ARRIVED_BYTE, TARGET_ID_BYTE, CAPTURE_ID_BYTE, DEAD_BYTE, get_capturer, NONE, SQUAD, log, safe_move, _set_flag, _is_dead, near_enemy_base,
     is_away, set_away, away_mask, is_away_name, get_zone, set_zone, clear_zone, zone_decode,
     MEM, touch, walk_blocked, dash_blocked, enemy_champions, ally_champions, terrain_blocked, spawn_distance,
-    visible_tiles,
+    visible_tiles, in_strike,
 )
 from bots.camp_fight import step_towards, tiles_around, _excludes_walking, camp_position, camp_danger_zone, REPLAN_FAR_DIST
 
@@ -1145,7 +1145,7 @@ def away_turn(me, st):
 def hunt_turn(me, st):
     """Fight, flee, join a hunt or come back. True = turn spent (skip the rest of the turn)."""
     global _mode, _last_fight_round, _last_enemy_round, _last_enemy_pos, _arrive_round, _away_round
-    global _decision, _kite
+    global _decision, _kite, _chased
     rnd = cambc.round_number()
 
     # A. housekeeping
@@ -1169,6 +1169,15 @@ def hunt_turn(me, st):
     prof.mark("ht.snap")
     pos = me.position()
     enemies = [u for u in seen if u.pos.chebyshev_distance(pos) <= ENGAGE_RADIUS]
+    if in_strike():
+        # A hole is not cover for vision. Chasing a champion seen on the next island
+        # pulls one dasher out of the camp and the others die finishing it alone.
+        enemies = [u for u in enemies if u.pos.chebyshev_distance(pos) <= 3]
+        if not enemies:
+            if is_away():
+                _chased = False                 # vision across a hole is not a reason to drop the island
+                rejoin(me, st)
+            return False
     assessed = assessed_enemies(me, seen)            # also refreshes the memory every turn
     prof.mark("ht.assessed")
     if enemies:

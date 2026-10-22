@@ -6,7 +6,7 @@ overrides play_turn() or move_towards() in its own file.
 import cambc
 from cambc import game_map
 from bots.camp_fight import (
-    SquadState, report_dead, focused_camp, blocked_tiles, approach_goals, step_towards,
+    SquadState, report_dead, approach_step,
 )
 from bots.common import SQUAD, init_squad, new_turn
 import bots.builds as builds
@@ -43,9 +43,12 @@ def try_place_bush_ward(me):
     """
     if me.ward_cooldown() > 0:
         return
-    pos = me.position()
-    bushes = _get_bushes()
-    if not bushes.is_set(pos):
+    try:
+        pos = me.position()
+        bushes = _get_bushes()
+        if not bushes.is_set(pos):
+            return
+    except Exception:
         return
 
     my_wards = me.ward_positions()
@@ -64,7 +67,7 @@ def try_place_bush_ward(me):
         target_tile = pos
     else:
         # Our tile is taken by an ally's ward: find a free nearby bush tile within range 2
-        free_bushes = (me.ward_placement_tiles() & bushes) & ~other_ally_wards
+        free_bushes = (me.ward_placement_tiles() & bushes.copy()) & ~other_ally_wards
         if not free_bushes.is_empty():
             target_tile = min(free_bushes.positions(), key=lambda p: pos.chebyshev_distance(p))
 
@@ -79,17 +82,7 @@ def try_place_bush_ward(me):
 
 
 def move_towards(target):
-    me = cambc.me()
-    if not me.can_move():
-        return False
-    focus = focused_camp(target)
-    aim = focus.position() if focus is not None else target
-    blocked = blocked_tiles(target)
-    goals = approach_goals(aim, me, blocked)
-    if goals.is_empty():
-        return False
-    r = step_towards(me, blocked, goals, key=("mv", aim.x, aim.y))
-    return r   # dashes only for champions in DASHERS
+    return approach_step(target)
 
 
 class ChampionBot:

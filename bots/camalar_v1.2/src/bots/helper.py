@@ -1,6 +1,8 @@
 from cambc import game_map
 import cambc
 from bots import roster
+from bots import fightmodel
+from bots import dashmap
 
 from bots.common import (  # noqa: F401  (log / ECHO_STDERR are re-exported: draft.py imports log from here)
     SQUAD, ARRIVED_BYTE, ECHO_STDERR, log, _is_dead, _set_flag, safe_move,
@@ -24,6 +26,14 @@ HEALTH_MULTIPLIERS = {ct: s.hp_mult for ct, s in roster.SPECS.items()}
 # more, so we remember what we saw while it was still next to us.
 _last_seen = {}
 _last_seen_emblems = {}
+_last_passives = {}   # name -> (monster, durability, jungle) emblem owned
+
+
+def emblem_flags(items):
+    """(Monster, Durability, Jungle) emblem owned: emblem ids are the odd item ids of each family."""
+    return (items[1] + items[3] + items[5] > 0,
+            items[13] + items[15] + items[17] > 0,
+            items[25] + items[27] + items[29] > 0)
 
 
 OBSERVE_EVERY = 6      # rounds between two ally scans (stats only change when someone shops)
@@ -75,7 +85,9 @@ def observe_allies():
     try:
         name = me.champion_name()
         _last_seen[name] = (me.strength(), me.focus(), me.max_health())
-        _last_seen_emblems[name] = builds.count_completed_emblems(me.item_count())
+        items = me.item_count()
+        _last_seen_emblems[name] = builds.count_completed_emblems(items)
+        _last_passives[name] = emblem_flags(items)
         _seen_round[name] = rnd
     except Exception:
         pass
@@ -90,7 +102,9 @@ def observe_allies():
             if name in _seen_round and rnd - _seen_round[name] < ALLY_STALE:
                 continue
             _last_seen[name] = (ch.strength(), ch.focus(), ch.max_health())
-            _last_seen_emblems[name] = builds.count_completed_emblems(ch.item_count())
+            items = ch.item_count()
+            _last_seen_emblems[name] = builds.count_completed_emblems(items)
+            _last_passives[name] = emblem_flags(items)
             _seen_round[name] = rnd
         except Exception:  # listed but not readable (not in vision): keep the previous snapshot
             pass
@@ -144,6 +158,59 @@ def damage_and_health(only=None, include_away=False, live=None):
         t_hth += _health_of(name, health, focus)
 
     return t_dmg, t_hth
+
+
+def squad_summary(only=None, include_away=False, live=None, pit=False, pit_name=None):
+    """fightmodel.SquadSummary of the allied squad (same filters as damage_and_health).
+
+    Camp fights use this instead of the flat damage/health: it counts emblems (Monster,
+    Jungle, Durability) and, per fight length, heals, shields and stuns with their cooldowns.
+    Heal / shield champions use base health: their effect is added by the model, not by
+    the hp_mult fudge (which stays for PvP in hunt.py).
+
+    pit: island strike. Monsters hit the nearest body, so only one melee stands in the pit
+    and the others hold just behind, swapping in as health drops. Every striker's health,
+    heals, shields and stuns still count; only the pit melee's basic damage does.
+    pit_name: that melee (defaults to the highest-damage one).
+    """
+    observe_allies()
+    absent = MEM[DEAD_BYTE] & ((1 << len(SQUAD)) - 1)
+    if not include_away:
+        absent |= away_mask()
+    wanted = None if only is None else set(only)
+    parts = []
+    for i, name in enumerate(SQUAD):
+        if absent & (1 << i) or (wanted is not None and name not in wanted):
+            continue
+        seen = _last_seen.get(name)
+        if seen is None:
+            continue
+        strength, focus, health = seen
+        if live is not None and name in live:
+            health = min(health, live[name])
+        spec = roster.spec(name)
+        sustain = spec.heal_mult or spec.shield_mult
+        mon, dur, jun = _last_passives.get(name, (False, False, False))
+        parts.append((_strength_of(name, strength, focus),
+                      health if sustain else _health_of(name, health, focus),
+                      spec.heal_mult * focus, spec.shield_mult * focus, spec.stun_cast,
+                      mon, dur, jun, name, spec.role == "ranged"))
+    if pit and len(parts) > 1:
+        melee = [n for n, part in enumerate(parts) if not part[9]]
+        if len(melee) > 1:
+            if pit_name is not None and any(parts[n][8] == pit_name for n in melee):
+                keep = next(n for n in melee if parts[n][8] == pit_name)
+            else:
+                keep = max(melee, key=lambda n: parts[n][0])
+            for n in melee:
+                if n == keep:
+                    continue
+                dps, hp, heal, shield, stun, mon, dur, jun, name, ranged = parts[n]
+                parts[n] = (0.0, hp, heal, shield, stun, mon, dur, jun, name, ranged)
+    summary = fightmodel.SquadSummary()
+    for dps, hp, heal, shield, stun, mon, dur, jun, _name, _ranged in parts:
+        summary.add(dps, hp, heal=heal, shield=shield, stun=stun, monster=mon, durability=dur, jungle=jun)
+    return summary
 
 
 # ------------------------------------------------------------ saving gems (altars)
@@ -308,7 +375,9 @@ def save_gems(node, force=False):
             step = field.next_move_from(pos)
     else:
         step = field.next_move_from(pos)
-    if step is None:                         # unreachable: give up, keep fighting
+    if step is None:                         # unreachable on foot: dashers cross one-tile holes
+        if dashmap.bridge_step(me, blocked, goals, ("altar",)):
+            return True
         _saving = False
         return False
     safe_move(me, step)
@@ -338,13 +407,53 @@ def unavailable(cleared):
     return {label for label, ready in cleared.items() if ready > now}
 
 
+def islands_enabled():
+    """Island camps (dash-only) are planned only when every squad member can dash."""
+    return dashmap.squad_can_dash(SQUAD)
+
+
+ISLAND_BIAS = 1.5     # island loot is worth more than its rate: only dashers can take it, the enemy mostly cannot contest it
+STRIKE_WIN = 1.15     # open / plan an island camp only above this fight ratio (one melee pits; the rest swap in)
+
+
+def strike_value(tables, strike_node, main_node, excluded_isl, excluded_main, margin=1.0):
+    """Island camp the dashers should go for on their own, or None.
+
+    Split plan: the dashers take an island while the others work the walkable camps without them.
+    It wins when the island rate beats what the dashers add to the main squad:
+        rate_island(dashers)  >  margin * (rate_main(full squad) - rate_main(non-dashers)).
+    Rates are loot per round (value / (travel + fight time + capture)) from the fight model.
+    """
+    if not tables.island_labels():
+        return None
+    dash = [n for n in SQUAD if dashmap.can_dash(n)]
+    rest = [n for n in SQUAD if not dashmap.can_dash(n)]
+    if not dash or not rest:
+        return None
+    # One melee stands in the pit; the summary counts only that melee's damage plus everyone's health.
+    r_isl, label = tables.best_rate(strike_node, squad_summary(dash, pit=True), excluded_isl,
+                                    islands=True, win=STRIKE_WIN)
+    if label is None or r_isl <= 0:
+        return None
+    r_full, _ = tables.best_rate(main_node, squad_summary(include_away=True), excluded_main,
+                                 islands=False, limit=10)
+    r_rest, _ = tables.best_rate(main_node, squad_summary(rest, include_away=True), excluded_main,
+                                 islands=False, limit=10)
+    return label if r_isl * ISLAND_BIAS > max(r_full - r_rest, 0.0) * margin else None
+
+
 def pick_next_target(tables, node, excluded):
     """Best reachable camp from `node` that is not in `excluded`.
 
-    Returns (label, (x, y)) or None. Used both live and to precompute ahead.
+    Scored with the fight model (emblems, shields, heals, stuns). Island camps are
+    excluded unless the whole squad dashes. Returns (label, (x, y)) or None.
     """
     dmg, hth = damage_and_health()
-    label = tables.best_camp_from(node, dmg, hth, excluded)
+    excluded = set(excluded)
+    if not islands_enabled():
+        excluded |= tables.island_labels()
+    label = tables.best_camp_from(node, dmg, hth, excluded,
+                                  advantage_fn=squad_summary().advantage)
     if label is None:
         return None
     return label, tuple(tables.camp(label)["coords"])

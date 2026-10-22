@@ -43,6 +43,11 @@ Layout (little endian):
               in 1024 bytes, NIBBLE otherwise (see choose_encoding()).
     nearest   (n_camps + 1) * (B altar id, B distance): S first, then the camps.
               Exact distance byte; altar id 0 / distance 255 = no altar reachable.
+    islands   ceil(n_camps / 8) bytes, bit k = camp k is an ISLAND: not reachable by
+              walking, only by dashing over one-tile holes (see bots/dashmap.py). Table 3.
+              The distances of island pairs in `dists` / S row are dash-graph distances
+              (crossing a bridge hole costs one step), patched in by the draft.
+    profile gold_only byte: bit 0 gold_only, bits 1-4 = (monsters in the group - 1).
 
 Fuel: Python is expensive inside the sandbox (roughly 1e4 fuel per simple loop
 iteration), so both directions avoid per-entry Python loops: the distance block
@@ -54,7 +59,7 @@ import struct
 #from bots.common import log
 
 MAGIC = b"LT"
-VERSION = 4
+VERSION = 5
 MAX_SIZE = 1024
 INF_BYTE = 255
 MAX_DIST = 254
@@ -82,13 +87,13 @@ def camp_priority(gems, gold, dist, value_priority, gold_priority,
                   gold_only=False, gold_only_value=0.0):
     """Priority score of a camp destination; 0.0 when unreachable.
 
-    A gold-only camp scores as gold_only_value * gold / distance. The combat
-    advantage factor is applied later by camp_scores() / best_camps_from().
+    A gold-only camp (made only of gold clusters) has the fixed value
+    gold_only_value instead of the gems/gold formula.
     """
     if dist == math.inf:
         return 0.0
     if gold_only:
-        value = gold_only_value * gold
+        value = gold_only_value
     else:
         value = value_priority * (gems + gold_priority * gold)
     # Distinct nodes sharing a tile would give dist 0; avoid dividing by zero.
@@ -128,16 +133,22 @@ def _u16(value):
 
 def profile_key(node, stats):
     """Statistics of a camp that can be shared between camps: the stored profile."""
-    return (_u16(stats["health"]), _u16(stats["damage"]),
-            _u16(node["gems"]), _u16(node["gold"]),
-            1 if node.get("gold_only") else 0)
+    health = int(stats["health"] + 0.5)
+    damage = int(stats["damage"] + 0.5)
+    gems = node["gems"]
+    gold = node["gold"]
+    n = node.get("n_camps", 1)
+    n = 1 if n < 1 else (16 if n > 16 else n)
+    return (health if health < U16_MAX else U16_MAX, damage if damage < U16_MAX else U16_MAX,
+            gems if gems < U16_MAX else U16_MAX, gold if gold < U16_MAX else U16_MAX,
+            (1 if node.get("gold_only") else 0) | ((n - 1) << 1))
 
 
 def choose_encoding(n_camps, n_profiles, n_altars=0, explicit_ids=False):
     """ENC_EXACT, ENC_NIBBLE (smallest that fits in 1024 bytes), or None."""
     size = (_HEADER.size + n_profiles * _PROFILE.size
             + n_camps * (5 if explicit_ids else 3) + n_altars * _ALTAR.size
-            + 2 * (n_camps + 1))
+            + 2 * (n_camps + 1) + (n_camps + 7) // 8)
     entries = (n_camps + 1) * n_camps // 2
     if size + entries <= MAX_SIZE:
         return ENC_EXACT
@@ -219,6 +230,11 @@ def encode(nodes, camp_stats, encoding, tri_rows, nearest, value_priority, gold_
     for altar_id, dist in nearest:
         flat += (altar_id, dist)
     parts.append(struct.pack("<" + "BB" * (n_camps + 1), *flat))
+    mask = 0
+    for k, node in enumerate(camps):
+        if node.get("island"):
+            mask |= 1 << k
+    parts.append(mask.to_bytes((n_camps + 7) // 8, "little"))
 
     out = b"".join(parts)
     if len(out) > MAX_SIZE:
@@ -286,6 +302,8 @@ class LookupTables:
         self._distances = None
         self._rows = {}                    # node index -> camp_scores() row (see _build_row)
         self._camp_info = None
+        self._info = None
+        self._islands = {n["label"] for n in nodes if n.get("island")}
 
     # -- raw access by index -------------------------------------------------
 
@@ -356,6 +374,13 @@ class LookupTables:
     def camp_labels(self):
         return [n["label"] for n in self.nodes if n["type"] == "camp"]
 
+    def island_labels(self):
+        """Camp labels only reachable by dashing over holes (Table 3)."""
+        return self._islands
+
+    def is_island(self, label):
+        return label in self._islands
+
     def altar_labels(self):
         return [n["label"] for n in self.nodes if n["type"] == "altar"]
 
@@ -385,9 +410,9 @@ class LookupTables:
         if row is None:
             row = self._rows[i] = self._build_row(i)
         return {label: entry * (damage / camp_health - camp_damage / health)
-                for label, entry, camp_health, camp_damage, _reachable in row}
+                for label, entry, camp_health, camp_damage, _reachable, _n in row}
 
-    def best_camp_from(self, src, damage, health, excluded=()):
+    def best_camp_from(self, src, damage, health, excluded=(), advantage_fn=None):
         """First camp label of best_camps_from() that is not excluded and is reachable (None if none).
 
         Same answer as walking best_camps_from() and skipping excluded / unreachable
@@ -400,10 +425,13 @@ class LookupTables:
             row = self._rows[i] = self._build_row(i)
         best = None
         best_key = None
-        for label, entry, camp_health, camp_damage, reachable in row:
+        for label, entry, camp_health, camp_damage, reachable, n_mon in row:
             if not reachable or label in excluded:
                 continue
-            advantage = damage / camp_health - camp_damage / health
+            if advantage_fn is not None:        # fight model: emblems, shields, heals, stuns
+                advantage = advantage_fn(camp_health, camp_damage, n_mon)
+            else:
+                advantage = damage / camp_health - camp_damage / health
             if advantage < 0:
                 key = (0, advantage)            # less negative = better
             else:
@@ -426,22 +454,23 @@ class LookupTables:
                     continue
                 stats = self.camp_stats[node["id"]]
                 if node["gold_only"]:
-                    value = self._gov * node["gold"]
+                    value = self._gov
                 else:
                     value = self._vp * (node["gems"] + self._gp * node["gold"])
-                info.append((j, node["label"], value, stats["health"], stats["damage"]))
+                info.append((j, node["label"], value, stats["health"], stats["damage"],
+                         stats.get("n", 1)))
             self._camp_info = info
         tri = self._tri
         row = []
         if i >= tri:                                # altar source: generic path
-            for j, label, value, camp_health, camp_damage in self._camp_info:
+            for j, label, value, camp_health, camp_damage, n_mon in self._camp_info:
                 row.append((label, self.entry_at(i, j), camp_health, camp_damage,
-                            self.dist_at(i, j) != math.inf))
+                            self.dist_at(i, j) != math.inf, n_mon))
             return row
         dist = self._dist
         nibble = self._nibble
         inf = math.inf
-        for j, label, value, camp_health, camp_damage in self._camp_info:
+        for j, label, value, camp_health, camp_damage, n_mon in self._camp_info:
             if j == i:
                 continue
             a, b = (i, j) if i < j else (j, i)
@@ -454,9 +483,9 @@ class LookupTables:
                 byte = dist[pos]
                 d = inf if byte == INF_BYTE else byte
             if d == inf:
-                row.append((label, 0.0, camp_health, camp_damage, False))
+                row.append((label, 0.0, camp_health, camp_damage, False, n_mon))
             else:
-                row.append((label, value / max(d, 1), camp_health, camp_damage, True))
+                row.append((label, value / max(d, 1), camp_health, camp_damage, True, n_mon))
         return row
 
     def altar_scores(self, src, gems, threshold, health, max_health, danger):
@@ -475,6 +504,40 @@ class LookupTables:
         label, dist = nearest
         return {label: altar_score(gems, threshold, dist, health, max_health, danger)}
 
+    def best_rate(self, src, summary, excluded=(), islands=None, limit=None, capture=5.0, win=1.0):
+        """(rate, label) of the best camp by loot per round: value / (travel + fight time + capture).
+
+        summary: fightmodel.SquadSummary of the group that goes. Only camps it beats count.
+        islands: True = only island camps, False = only walkable ones, None = both.
+        limit: shortlist the N best by static value/dist first (cheap in Python fuel).
+        """
+        i = self._index[src]
+        row = self._rows.get(i)
+        if row is None:
+            row = self._rows[i] = self._build_row(i)
+        isl = self._islands
+        cands = [(item[1], item[0]) for item in row
+                 if item[4] and item[0] not in excluded
+                 and (islands is None or (item[0] in isl) == islands)]
+        if limit:
+            cands.sort(reverse=True)
+            cands = cands[:limit]
+        if self._info is None:
+            self._info = {t[1]: (t[0], t[2], t[3], t[4], t[5]) for t in self._camp_info}
+        best_rate, best = 0.0, None
+        for _, label in cands:
+            j, value, health, damage, n_mon = self._info[label]
+            d = self.dist_at(i, j)
+            if d == math.inf:
+                continue
+            dps, hp, incoming = summary.evaluate(health, damage, n_mon)
+            if dps <= 0 or dps * hp < incoming * health * win:
+                continue
+            rate = value / (d + health / dps + capture)
+            if rate > best_rate:
+                best_rate, best = rate, label
+        return best_rate, best
+
     def best_camps_from(self, src, damage, health):
         """Camp labels from src.
 
@@ -489,7 +552,7 @@ class LookupTables:
         if row is None:
             row = self._rows[i] = self._build_row(i)
         keyed = []
-        for n, (label, entry, camp_health, camp_damage, _r) in enumerate(row):
+        for n, (label, entry, camp_health, camp_damage, _r, _m) in enumerate(row):
             advantage = damage / camp_health - camp_damage / health
             key = (0, advantage) if advantage < 0 else (1, entry * advantage)
             keyed.append((key, -n, label))
@@ -527,11 +590,13 @@ def decode(data):
         rec = camp_fmt.unpack_from(data, pos + k * camp_fmt.size)
         cid = rec[0] if explicit_ids else k
         x, y, profile = rec[-3:]
-        health, damage, gems, gold, gold_only = profiles[profile]
+        health, damage, gems, gold, flag = profiles[profile]
+        n_mon = (flag >> 1) + 1
         nodes.append({"label": "M%d" % cid, "type": "camp", "id": cid,
                       "coords": (x, y), "gems": gems, "gold": gold,
-                      "gold_only": bool(gold_only)})
-        camp_stats[cid] = {"id": cid, "coords": (x, y), "health": health, "damage": damage}
+                      "gold_only": bool(flag & 1), "n_mon": n_mon, "island": False})
+        camp_stats[cid] = {"id": cid, "coords": (x, y), "health": health, "damage": damage,
+                           "n": n_mon}
     pos += n_camps * camp_fmt.size
     for n in range(1, n_altars + 1):
         x, y = _ALTAR.unpack_from(data, pos)
@@ -542,7 +607,7 @@ def decode(data):
     expected = (n_camps + 1) * n_camps // 2
     if nibble:
         expected = (expected + 1) // 2
-    extras = 2 * (n_camps + 1)
+    extras = 2 * (n_camps + 1) + (n_camps + 7) // 8
     if len(data) - pos < expected + extras:
         raise ValueError("lookup tables have wrong distance block size (%d bytes, need %d)"
                          % (len(data) - pos, expected + extras))
@@ -551,6 +616,10 @@ def decode(data):
 
     flat = struct.unpack_from("<" + "BB" * (n_camps + 1), data, pos)
     nearest = list(zip(flat[0::2], flat[1::2]))
+    pos += 2 * (n_camps + 1)
+    mask = int.from_bytes(data[pos:pos + (n_camps + 7) // 8], "little")
+    for k, node in enumerate(nodes[1:1 + n_camps]):
+        node["island"] = bool((mask >> k) & 1)
 
     return LookupTables(nodes, camp_stats, block, nibble, nearest,
                         value_priority, gold_priority, gold_only_value)

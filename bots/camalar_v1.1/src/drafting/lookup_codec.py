@@ -82,13 +82,13 @@ def camp_priority(gems, gold, dist, value_priority, gold_priority,
                   gold_only=False, gold_only_value=0.0):
     """Priority score of a camp destination; 0.0 when unreachable.
 
-    A gold-only camp (made only of gold clusters) has the fixed value
-    gold_only_value instead of the gems/gold formula.
+    A gold-only camp scores as gold_only_value * gold / distance. The combat
+    advantage factor is applied later by camp_scores() / best_camps_from().
     """
     if dist == math.inf:
         return 0.0
     if gold_only:
-        value = gold_only_value
+        value = gold_only_value * gold
     else:
         value = value_priority * (gems + gold_priority * gold)
     # Distinct nodes sharing a tile would give dist 0; avoid dividing by zero.
@@ -426,7 +426,7 @@ class LookupTables:
                     continue
                 stats = self.camp_stats[node["id"]]
                 if node["gold_only"]:
-                    value = self._gov
+                    value = self._gov * node["gold"]
                 else:
                     value = self._vp * (node["gems"] + self._gp * node["gold"])
                 info.append((j, node["label"], value, stats["health"], stats["damage"]))
